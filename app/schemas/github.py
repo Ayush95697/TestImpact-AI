@@ -71,6 +71,123 @@ class FileChangeResponse(BaseModel):
     lines_deleted: int
 
 
+class ProcessedFileResponse(BaseModel):
+    file_path: str
+    file_name: str
+    file_extension: str
+    previous_filename: Optional[str] = None
+    change_type: str
+    additions: int
+    deletions: int
+    patch: Optional[str] = None
+    language: Optional[str] = None
+    classification: str
+    is_ast_eligible: bool
+    is_excluded: bool
+    exclusion_reason: Optional[str] = None
+
+
+class ASTSymbolResponse(BaseModel):
+    name: str
+    type: Literal["function", "class", "method"]
+    stable_id: str
+    change_type: Literal["added", "modified", "deleted"]
+    start_line: int
+    end_line: int
+    parameters: list[str] = Field(default_factory=list)
+
+
+class ASTImportResponse(BaseModel):
+    module: str
+    statement: str
+    change_type: Literal["added", "modified", "deleted", "unchanged"]
+    start_line: int
+
+
+class ASTFileAnalysisResponse(BaseModel):
+    file_path: str
+    previous_filename: Optional[str] = None
+    language: Optional[str] = None
+    change_type: str
+    parse_status: Literal["success", "syntax_error", "source_missing", "skipped", "error"]
+    symbols: list[ASTSymbolResponse] = Field(default_factory=list)
+    imports: list[ASTImportResponse] = Field(default_factory=list)
+    error: Optional[str] = None
+
+
+class PullRequestASTAnalysisResponse(BaseModel):
+    analysis_job_id: str
+    base_commit: Optional[str] = None
+    head_commit: Optional[str] = None
+    files: list[ASTFileAnalysisResponse] = Field(default_factory=list)
+
+
+class DependencyNodeResponse(BaseModel):
+    id: str
+    file_path: str
+    name: str
+    type: Literal["function", "class", "method"]
+    stable_id: str
+    start_line: int
+    end_line: int
+    parameters: list[str] = Field(default_factory=list)
+    language: str
+
+
+class DependencyEvidenceResponse(BaseModel):
+    file_path: str
+    start_line: int
+    statement: str
+
+
+class DependencyEdgeResponse(BaseModel):
+    caller: str
+    callee: str
+    kind: Literal["call"]
+    evidence: DependencyEvidenceResponse
+
+
+class UnresolvedRelationshipResponse(BaseModel):
+    file_path: str
+    from_: Optional[str] = Field(default=None, alias="from")
+    target: str
+    reason: str
+    statement: str
+    start_line: int
+    candidate_ids: list[str] = Field(default_factory=list)
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class DependencyPathResponse(BaseModel):
+    from_: str = Field(alias="from")
+    to: str
+    path: list[str]
+
+
+class DependencyChangedSymbolResponse(BaseModel):
+    file_path: str
+    name: str
+    type: Literal["function", "class", "method"]
+    stable_id: str
+    change_type: Literal["added", "modified", "deleted"]
+    node_id: str
+
+
+class DependencyAnalysisResponse(BaseModel):
+    status: Literal["COMPLETED", "PARTIALLY_COMPLETED", "FAILED"]
+    changed_symbols: list[DependencyChangedSymbolResponse] = Field(default_factory=list)
+    symbol_registry: list[DependencyNodeResponse] = Field(default_factory=list)
+    dependency_nodes: list[DependencyNodeResponse] = Field(default_factory=list)
+    dependency_edges: list[DependencyEdgeResponse] = Field(default_factory=list)
+    direct_callers: dict[str, list[str]] = Field(default_factory=dict)
+    direct_callees: dict[str, list[str]] = Field(default_factory=dict)
+    transitive_relationships: dict[str, list[str]] = Field(default_factory=dict)
+    dependency_paths: list[DependencyPathResponse] = Field(default_factory=list)
+    unresolved_relationships: list[UnresolvedRelationshipResponse] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+
+
 class PullRequestResponse(BaseModel):
     pr_number: int
     title: str
@@ -83,6 +200,7 @@ class PullRequestResponse(BaseModel):
     merged_at: Optional[datetime] = None
     diff: str
     changed_files: list[FileChangeResponse]
+    processed_files: list[ProcessedFileResponse] = Field(default_factory=list)
     commits: list[str]
 
 
@@ -91,8 +209,27 @@ class AnalyzePRResponse(BaseModel):
     pr_number: int
     analysis_job_id: str
     changed_files: list[str]
+    processed_files: list[ProcessedFileResponse] = Field(default_factory=list)
     commits: list[str]
-    status: Literal["READY_FOR_AST_ANALYSIS"]
+    status: Literal[
+        "READY_FOR_AST_ANALYSIS",
+        "IMPORTED",
+        "PROCESSING_DIFF",
+        "CLASSIFYING_FILES",
+        "ANALYZING_AST",
+        "ANALYZING_DEPENDENCIES",
+        "COMPLETED",
+        "PARTIALLY_COMPLETED",
+        "FAILED",
+        "EMPTY_DIFF",
+    ]
+    ast_analysis: Optional[PullRequestASTAnalysisResponse] = None
+    base_commit: Optional[str] = None
+    head_commit: Optional[str] = None
+    classification_summary: dict[str, int] = Field(default_factory=dict)
+    dependency_analysis: Optional[DependencyAnalysisResponse] = None
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
 
 
 class GitHubConnectionResponse(BaseModel):
