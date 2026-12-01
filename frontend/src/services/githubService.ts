@@ -1,7 +1,9 @@
 import { apiClient } from './api';
 import type {
   AnalyzePullRequestRequest,
-  AnalyzePullRequestResponse,
+  AnalysisJobAcceptedResponse,
+  AnalysisJobResultsResponse,
+  AnalysisJobStatusResponse,
   GitHubConnectionResponse,
   ImportedPullRequest,
   Repository,
@@ -30,8 +32,22 @@ export const githubService = {
     return response.data;
   },
 
-  async analyzePullRequest(payload: AnalyzePullRequestRequest): Promise<AnalyzePullRequestResponse> {
-    const response = await apiClient.post<AnalyzePullRequestResponse>('/analyze-pr', payload);
+  async analyzePullRequest(payload: AnalyzePullRequestRequest): Promise<AnalysisJobAcceptedResponse> {
+    const response = await apiClient.post<AnalysisJobAcceptedResponse>('/analyze-pr', payload);
+    return response.data;
+  },
+
+  async getAnalysisJobStatus(jobId: string): Promise<AnalysisJobStatusResponse> {
+    const response = await apiClient.get<AnalysisJobStatusResponse>(
+      `/analysis-jobs/${encodeURIComponent(jobId)}`
+    );
+    return response.data;
+  },
+
+  async getAnalysisJobResults(jobId: string): Promise<AnalysisJobResultsResponse> {
+    const response = await apiClient.get<AnalysisJobResultsResponse>(
+      `/analysis-jobs/${encodeURIComponent(jobId)}/results`
+    );
     return response.data;
   },
 

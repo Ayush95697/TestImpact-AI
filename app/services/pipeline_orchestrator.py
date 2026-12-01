@@ -1,15 +1,20 @@
 """Unified orchestration for GitHub PR backend analysis."""
 
 import posixpath
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 from uuid import uuid4
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.github import FileChange, GitHubAnalysisJob, GitHubCommit, PullRequest
-from app.services.ast_analysis import analyze_processed_files_with_artifacts
+from app.services.ast_analysis import (
+    ParsedSourceArtifact,
+    analyze_processed_files_with_artifacts,
+)
 from app.services.dependency_analysis import (
     analyze_dependencies,
     build_repository_symbol_index,
@@ -18,13 +23,29 @@ from app.services.file_classifier import process_changed_files
 from app.services.github_service import GitHubService, GitHubServiceError
 
 
+@dataclass
+class PipelineStageUpdate:
+    stage_key: str
+    status: str
+    progress: int = 0
+    result: Optional[Dict[str, Any]] = None
+    warnings: List[str] = field(default_factory=list)
+    errors: List[str] = field(default_factory=list)
+    metrics: Dict[str, Any] = field(default_factory=dict)
+
+
 def run_github_pr_pipeline(
     db: Session,
     repository: Any,
     pr_number: int,
     service: GitHubService,
+    *,
+    stage_callback: Optional[Callable[[PipelineStageUpdate], None]] = None,
 ) -> Dict[str, Any]:
     """Execute import, diff, classification, AST, and dependency stages."""
+    pipeline_started = time.monotonic()
+    _emit_stage(stage_callback, "pr_import", "RUNNING")
+    db.commit()
     try:
         pull_request_data = service.fetch_pull_request(
             repository.owner,
@@ -53,7 +74,15 @@ def run_github_pr_pipeline(
             pr_number,
             diff,
         )
-    except GitHubServiceError:
+    except Exception as exc:
+        db.rollback()
+        _emit_stage(
+            stage_callback,
+            "pr_import",
+            "FAILED",
+            errors=[_error_message(exc)],
+            metrics={"duration_ms": _elapsed_ms(pipeline_started)},
+        )
         raise
 
     completeness_warnings = _get_changed_file_completeness_warnings(
@@ -107,121 +136,261 @@ def run_github_pr_pipeline(
         status="PROCESSING_DIFF",
     )
     db.add(job)
-    db.flush()
+    try:
+        db.commit()
+        db.refresh(pull_request)
+    except IntegrityError as exc:
+        db.rollback()
+        _emit_stage(
+            stage_callback,
+            "pr_import",
+            "FAILED",
+            errors=["GitHub pull request data conflicted with an existing import"],
+            metrics={"duration_ms": _elapsed_ms(pipeline_started)},
+        )
+        raise GitHubServiceError(
+            409,
+            "GitHub pull request data conflicted with an existing import",
+        ) from exc
 
+    imported_result = {
+        "analysis_job_id": job_id,
+        "pull_request": {
+            **imported["pull_request"],
+            "created_at": imported["pull_request"]["created_at"].isoformat(),
+            "merged_at": (
+                imported["pull_request"]["merged_at"].isoformat()
+                if imported["pull_request"]["merged_at"]
+                else None
+            ),
+        },
+        "base_commit": imported["base_commit"],
+        "head_commit": imported["head_commit"],
+        "commits": [
+            {
+                **item,
+                "timestamp": item["timestamp"].isoformat(),
+            }
+            for item in imported["commits"]
+        ],
+        "changed_files": imported["file_changes"],
+        "diff_available": True,
+    }
+    _emit_stage(
+        stage_callback,
+        "pr_import",
+        "COMPLETED",
+        progress=100,
+        result=imported_result,
+        warnings=completeness_warnings,
+        metrics={
+            "commit_count": len(imported["commits"]),
+            "changed_file_count": len(imported["file_changes"]),
+            "duration_ms": _elapsed_ms(pipeline_started),
+        },
+    )
+
+    stage_started = time.monotonic()
+    _set_analysis_job_status(db, job, "CLASSIFYING_FILES")
+    _emit_stage(stage_callback, "file_classification", "RUNNING")
     processed_files = process_changed_files(imported["file_changes"])
+    classification_counts: Dict[str, int] = {}
+    for item in processed_files:
+        classification = item["classification"]
+        classification_counts[classification] = classification_counts.get(classification, 0) + 1
+    _emit_stage(
+        stage_callback,
+        "file_classification",
+        "COMPLETED",
+        progress=100,
+        result={
+            "processed_files": processed_files,
+            "classification_summary": classification_counts,
+        },
+        metrics={
+            "processed_file_count": len(processed_files),
+            "ast_eligible_count": sum(
+                1 for item in processed_files if item["is_ast_eligible"]
+            ),
+            "duration_ms": _elapsed_ms(stage_started),
+        },
+    )
+
     ast_files: list[Dict[str, Any]] = []
-    dependency_result: Optional[Dict[str, Any]] = None
+    parsed_sources: list[ParsedSourceArtifact] = []
     warnings: list[str] = list(completeness_warnings)
     errors: list[str] = []
 
-    if not imported["file_changes"]:
-        job.status = "EMPTY_DIFF"
-        pipeline_status = "PARTIALLY_COMPLETED" if warnings else "EMPTY_DIFF"
-        if warnings:
-            job.status = "PARTIALLY_COMPLETED"
-    else:
-        job.status = "CLASSIFYING_FILES"
-        ast_files, parsed_sources = analyze_processed_files_with_artifacts(
+    eligible_count = sum(1 for item in processed_files if item["is_ast_eligible"])
+    stage_started = time.monotonic()
+    _set_analysis_job_status(db, job, "ANALYZING_AST")
+    _emit_stage(stage_callback, "ast_analysis", "RUNNING")
+    ast_files, parsed_sources = analyze_processed_files_with_artifacts(
+        processed_files,
+        base_commit=imported["base_commit"],
+        head_commit=imported["head_commit"],
+        fetch_source=lambda file_path, commit_sha: service.fetch_file_content(
+            repository.owner,
+            repository.name,
+            file_path,
+            commit_sha,
+        ),
+        progress_callback=_make_progress_callback(
+            stage_callback,
+            "ast_analysis",
+        ),
+    )
+    ast_failures = [
+        item["file_path"]
+        for item in ast_files
+        if item["parse_status"] not in {"success", "skipped"}
+    ]
+    if ast_failures:
+        errors.extend(
+            f"AST analysis failed or was incomplete: {path}"
+            for path in ast_failures
+        )
+    _emit_stage(
+        stage_callback,
+        "ast_analysis",
+        "COMPLETED",
+        progress=100,
+        result={
+            "base_commit": imported["base_commit"],
+            "head_commit": imported["head_commit"],
+            "files": ast_files,
+        },
+        errors=errors,
+        metrics={
+            "file_count": len(ast_files),
+            "parsed_file_count": sum(
+                1 for item in ast_files if item["parse_status"] == "success"
+            ),
+            "duration_ms": _elapsed_ms(stage_started),
+        },
+    )
+
+    stage_started = time.monotonic()
+    _set_analysis_job_status(db, job, "ANALYZING_REPOSITORY_INDEX")
+    _emit_stage(stage_callback, "repository_indexing", "RUNNING")
+    repository_sources: list[ParsedSourceArtifact] = []
+    index_warnings: list[str] = []
+    if eligible_count:
+        repository_sources, index_warnings = build_repository_symbol_index(
             processed_files,
-            base_commit=imported["base_commit"],
             head_commit=imported["head_commit"],
+            fetch_tree=lambda: service.fetch_repository_tree(
+                repository.owner,
+                repository.name,
+                imported["head_commit"],
+            ),
             fetch_source=lambda file_path, commit_sha: service.fetch_file_content(
                 repository.owner,
                 repository.name,
                 file_path,
                 commit_sha,
             ),
+            progress_callback=_make_progress_callback(
+                stage_callback,
+                "repository_indexing",
+            ),
         )
-        job.status = "ANALYZING_DEPENDENCIES"
-        eligible_count = sum(
-            1 for item in processed_files if item["is_ast_eligible"]
+    _emit_stage(
+        stage_callback,
+        "repository_indexing",
+        "COMPLETED",
+        progress=100,
+        result={
+            "files": [
+                _serialize_parsed_artifact(artifact)
+                for artifact in repository_sources
+            ],
+            "warnings": index_warnings,
+        },
+        warnings=index_warnings,
+        metrics={
+            "indexed_file_count": len(repository_sources),
+            "duration_ms": _elapsed_ms(stage_started),
+        },
+    )
+
+    stage_started = time.monotonic()
+    _set_analysis_job_status(db, job, "ANALYZING_DEPENDENCIES")
+    _emit_stage(stage_callback, "dependency_analysis", "RUNNING")
+    if not imported["file_changes"]:
+        dependency_result = None
+        dependency_stage_result = {"status": "EMPTY_DIFF"}
+    elif eligible_count:
+        dependency_result = analyze_dependencies(
+            processed_files,
+            ast_files,
+            parsed_sources=parsed_sources,
+            repository_sources=repository_sources,
+            index_warnings=index_warnings,
+            head_commit=imported["head_commit"],
         )
-        if eligible_count:
-            repository_sources, index_warnings = build_repository_symbol_index(
-                processed_files,
-                head_commit=imported["head_commit"],
-                fetch_tree=lambda: service.fetch_repository_tree(
-                    repository.owner,
-                    repository.name,
-                    imported["head_commit"],
-                ),
-                fetch_source=lambda file_path, commit_sha: service.fetch_file_content(
-                    repository.owner,
-                    repository.name,
-                    file_path,
-                    commit_sha,
-                ),
+        dependency_stage_result = dependency_result
+    else:
+        dependency_result = {
+            "status": "COMPLETED",
+            "changed_symbols": [],
+            "symbol_registry": [],
+            "dependency_nodes": [],
+            "dependency_edges": [],
+            "direct_callers": {},
+            "direct_callees": {},
+            "transitive_relationships": {},
+            "dependency_paths": [],
+            "unresolved_relationships": [],
+            "warnings": ["No AST-eligible files were found"],
+            "limitations": [
+                "Dynamic dispatch, reflection, runtime behavior, and unresolved references are not inferred."
+            ],
+        }
+        dependency_stage_result = dependency_result
+    if dependency_result is not None:
+        warnings.extend(dependency_result["warnings"])
+    _emit_stage(
+        stage_callback,
+        "dependency_analysis",
+        "COMPLETED",
+        progress=100,
+        result=dependency_stage_result,
+        warnings=dependency_result["warnings"] if dependency_result else [],
+        errors=errors,
+        metrics={
+            "node_count": len(dependency_result["dependency_nodes"]) if dependency_result else 0,
+            "edge_count": len(dependency_result["dependency_edges"]) if dependency_result else 0,
+            "unresolved_relationship_count": len(
+                dependency_result["unresolved_relationships"] if dependency_result else []
+            ),
+            "duration_ms": _elapsed_ms(stage_started),
+        },
+    )
+
+    if not imported["file_changes"]:
+        pipeline_status = "PARTIALLY_COMPLETED" if warnings else "EMPTY_DIFF"
+    elif (
+        ast_failures
+        or (
+            dependency_result is not None
+            and (
+                dependency_result["status"] != "COMPLETED"
+                or dependency_result["unresolved_relationships"]
+                or dependency_result["warnings"]
             )
-            dependency_result = analyze_dependencies(
-                processed_files,
-                ast_files,
-                parsed_sources=parsed_sources,
-                repository_sources=repository_sources,
-                index_warnings=index_warnings,
-                head_commit=imported["head_commit"],
-            )
-            warnings.extend(dependency_result["warnings"])
-        else:
-            dependency_result = {
-                "status": "COMPLETED",
-                "changed_symbols": [],
-                "symbol_registry": [],
-                "dependency_nodes": [],
-                "dependency_edges": [],
-                "direct_callers": {},
-                "direct_callees": {},
-                "transitive_relationships": {},
-                "dependency_paths": [],
-                "unresolved_relationships": [],
-                "warnings": ["No AST-eligible files were found"],
-                "limitations": [
-                    "Dynamic dispatch, reflection, runtime behavior, and unresolved references are not inferred."
-                ],
-            }
-            warnings.extend(dependency_result["warnings"])
+        )
+        or errors
+        or warnings
+    ):
+        pipeline_status = "PARTIALLY_COMPLETED"
+    else:
+        pipeline_status = "COMPLETED"
 
-        ast_failures = [
-            item["file_path"]
-            for item in ast_files
-            if item["parse_status"] not in {"success", "skipped"}
-        ]
-        if ast_failures:
-            errors.extend(
-                f"AST analysis failed or was incomplete: {path}"
-                for path in ast_failures
-            )
-        if (
-            ast_failures
-            or dependency_result["status"] != "COMPLETED"
-            or dependency_result["unresolved_relationships"]
-            or dependency_result["warnings"]
-            or errors
-            or warnings
-        ):
-            pipeline_status = "PARTIALLY_COMPLETED"
-            job.status = "PARTIALLY_COMPLETED"
-        else:
-            pipeline_status = "COMPLETED"
-            job.status = "COMPLETED"
+    job.status = pipeline_status
+    db.commit()
 
-    try:
-        db.commit()
-        db.refresh(pull_request)
-    except IntegrityError as exc:
-        db.rollback()
-        db.refresh(pull_request)
-        raise GitHubServiceError(
-            409,
-            "GitHub pull request data conflicted with an existing import",
-        ) from exc
-
-    classification_counts: Dict[str, int] = {}
-    for item in processed_files:
-        classification = item["classification"]
-        classification_counts[classification] = classification_counts.get(classification, 0) + 1
-
-    return {
+    result = {
         "repository": repository.full_name,
         "pr_number": pr_number,
         "analysis_job_id": job_id,
@@ -242,6 +411,104 @@ def run_github_pr_pipeline(
         "errors": errors,
         "warnings": warnings,
     }
+    _emit_stage(
+        stage_callback,
+        "finalization",
+        "COMPLETED",
+        progress=100,
+        result={
+            "analysis_job_id": job_id,
+            "status": pipeline_status,
+            "classification_summary": classification_counts,
+            "changed_file_count": len(imported["file_changes"]),
+        },
+        warnings=warnings,
+        errors=errors,
+        metrics={"duration_ms": _elapsed_ms(pipeline_started)},
+    )
+    return result
+
+
+def _emit_stage(
+    callback: Optional[Callable[[PipelineStageUpdate], None]],
+    stage_key: str,
+    stage_status: str,
+    *,
+    progress: int = 0,
+    result: Optional[Dict[str, Any]] = None,
+    warnings: Optional[List[str]] = None,
+    errors: Optional[List[str]] = None,
+    metrics: Optional[Dict[str, Any]] = None,
+) -> None:
+    if callback is None:
+        return
+    callback(
+        PipelineStageUpdate(
+            stage_key=stage_key,
+            status=stage_status,
+            progress=progress,
+            result=result,
+            warnings=warnings or [],
+            errors=errors or [],
+            metrics=metrics or {},
+        )
+    )
+
+
+def _set_analysis_job_status(db: Session, job: GitHubAnalysisJob, status_value: str) -> None:
+    job.status = status_value
+    db.commit()
+
+
+def _serialize_parsed_artifact(artifact: ParsedSourceArtifact) -> Dict[str, Any]:
+    parsed_source = artifact.parsed_source
+    return {
+        "file_path": artifact.file_path,
+        "language": artifact.language,
+        "commit_sha": artifact.commit_sha,
+        "parse_status": artifact.parse_status,
+        "error": artifact.error,
+        "symbols": parsed_source.symbols if parsed_source else [],
+        "imports": parsed_source.imports if parsed_source else [],
+        "calls": parsed_source.calls if parsed_source else [],
+    }
+
+
+def _progress_percent(completed: int, total: int) -> int:
+    if total <= 0:
+        return 100
+    return min(100, max(0, round(completed * 100 / total)))
+
+
+def _make_progress_callback(
+    callback: Optional[Callable[[PipelineStageUpdate], None]],
+    stage_key: str,
+) -> Callable[[int, int], None]:
+    last_progress = 0
+
+    def report(completed: int, total: int) -> None:
+        nonlocal last_progress
+        progress = _progress_percent(completed, total)
+        if progress < 100 and progress - last_progress >= 5:
+            _emit_stage(
+                callback,
+                stage_key,
+                "RUNNING",
+                progress=progress,
+            )
+            last_progress = progress
+
+    return report
+
+
+def _elapsed_ms(started_at: float) -> int:
+    return round((time.monotonic() - started_at) * 1000)
+
+
+def _error_message(exc: Exception) -> str:
+    if isinstance(exc, GitHubServiceError):
+        return exc.detail
+    return str(exc) or exc.__class__.__name__
 
 
 def _get_changed_file_completeness_warnings(

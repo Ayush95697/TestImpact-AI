@@ -22,6 +22,7 @@ def build_repository_symbol_index(
     head_commit: Optional[str],
     fetch_tree: TreeFetcher,
     fetch_source: SourceFetcher,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[list[ParsedSourceArtifact], list[str]]:
     """Parse a bounded set of unchanged production source files at the PR head."""
     warnings: list[str] = []
@@ -109,7 +110,9 @@ def build_repository_symbol_index(
         candidates = candidates[:MAX_REPOSITORY_INDEX_FILES]
 
     artifacts: list[ParsedSourceArtifact] = []
-    for file_path, language in candidates:
+    for index, (file_path, language) in enumerate(candidates, start=1):
+        if progress_callback is not None:
+            progress_callback(index - 1, len(candidates))
         try:
             source = fetch_source(file_path, head_commit)
         except GitHubServiceError as exc:
@@ -200,6 +203,9 @@ def build_repository_symbol_index(
         )
         if error:
             warnings.append(f"Repository source parsing reported errors for {file_path}")
+
+    if progress_callback is not None:
+        progress_callback(len(candidates), len(candidates))
 
     return artifacts, warnings
 

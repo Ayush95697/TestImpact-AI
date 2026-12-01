@@ -51,17 +51,22 @@ def analyze_processed_files_with_artifacts(
     base_commit: Optional[str],
     head_commit: Optional[str],
     fetch_source: SourceFetcher,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[list[Dict[str, Any]], list[ParsedSourceArtifact]]:
     """Return AST results and the head-version parser outputs used to produce them."""
-    analyzed = [
-        _analyze_file(
-            file_info,
-            base_commit=base_commit,
-            head_commit=head_commit,
-            fetch_source=fetch_source,
+    files = list(processed_files)
+    analyzed = []
+    for index, file_info in enumerate(files, start=1):
+        analyzed.append(
+            _analyze_file(
+                file_info,
+                base_commit=base_commit,
+                head_commit=head_commit,
+                fetch_source=fetch_source,
+            )
         )
-        for file_info in processed_files
-    ]
+        if progress_callback is not None:
+            progress_callback(index, len(files))
     return (
         [result for result, _artifact in analyzed],
         [artifact for _result, artifact in analyzed],

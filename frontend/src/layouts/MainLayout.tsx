@@ -1,20 +1,15 @@
 import React, { useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
-  Activity,
   ChevronRight,
-  FolderKanban,
-  GitPullRequest,
   Github,
-  History,
   Info,
-  LayoutDashboard,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
   X,
 } from 'lucide-react';
-import { useBackendHealth, useSystemCapabilities } from '../hooks/useSystemStatus';
+import { useBackendHealth } from '../hooks/useSystemStatus';
 import { BrandMark } from '../components/layout/BrandMark';
 import { ThemeToggle } from '../components/common/ThemeToggle';
 
@@ -26,12 +21,7 @@ interface NavItem {
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard },
-  { to: '/projects', label: 'Projects', icon: FolderKanban },
-  { to: '/change-requests', label: 'Change Requests', icon: GitPullRequest },
   { to: '/github', label: 'GitHub Integration', icon: Github, matchPrefix: '/github' },
-  { to: '/impact-analysis', label: 'Impact Analysis', icon: Activity, matchPrefix: '/impact-analysis' },
-  { to: '/analysis-history', label: 'Analysis History', icon: History },
   { to: '/about', label: 'About', icon: Info },
 ];
 
@@ -41,11 +31,6 @@ interface RouteMeta {
 }
 
 function getRouteMeta(pathname: string): RouteMeta {
-  if (pathname === '/') return { title: 'Dashboard', section: 'Overview' };
-  if (pathname.startsWith('/projects')) return { title: 'Projects & QA Assets', section: 'Workspace' };
-  if (pathname.startsWith('/change-requests')) return { title: 'Change Requests', section: 'Analysis Input' };
-  if (pathname.startsWith('/impact-analysis')) return { title: 'Impact Analysis', section: 'Core Workspace' };
-  if (pathname.startsWith('/analysis-history')) return { title: 'Analysis History', section: 'Audit Trail' };
   if (pathname.startsWith('/github')) return { title: 'GitHub Integration', section: 'Repository Input' };
   if (pathname.startsWith('/about')) return { title: 'About TestImpact AI', section: 'Documentation' };
   return { title: 'TestImpact AI', section: 'Platform' };
@@ -57,11 +42,9 @@ export const MainLayout: React.FC<{ children: React.ReactNode }> = ({ children }
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const healthQuery = useBackendHealth();
-  const capabilitiesQuery = useSystemCapabilities();
 
   const routeMeta = getRouteMeta(location.pathname);
   const isBackendOnline = healthQuery.isSuccess && healthQuery.data?.status === 'healthy';
-  const capabilities = capabilitiesQuery.data;
 
   const renderSidebarContent = (isMobile = false) => {
     const collapsed = !isMobile && sidebarCollapsed;
@@ -229,11 +212,7 @@ export const MainLayout: React.FC<{ children: React.ReactNode }> = ({ children }
                   ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300'
                   : 'border-red-200 bg-red-50 text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300'
               }`}
-              title={
-                capabilities
-                  ? `RAG Embeddings: ${capabilities.rag_available ? 'Ready' : 'Not Configured'} | LLM Explanations: ${capabilities.llm_explanations_available ? 'Available' : 'Disabled'}`
-                  : 'Checking FastAPI server connectivity'
-              }
+              title="FastAPI server connectivity"
             >
               <span
                 className={`h-2 w-2 rounded-full ${
@@ -255,30 +234,6 @@ export const MainLayout: React.FC<{ children: React.ReactNode }> = ({ children }
                 {healthQuery.isLoading ? '...' : isBackendOnline ? 'Online' : 'Offline'}
               </span>
             </div>
-
-            {isBackendOnline && capabilities && (
-              <div className="hidden lg:flex items-center gap-1.5 rounded-full border border-app-border bg-app-muted/70 px-2.5 py-1 text-[11px] font-medium text-app-text-secondary">
-                <span
-                  className={
-                    capabilities.rag_available
-                      ? 'text-teal-600 dark:text-teal-400'
-                      : 'text-app-text-secondary'
-                  }
-                >
-                  RAG: {capabilities.rag_available ? 'On' : 'Off'}
-                </span>
-                <span className="text-app-border-strong">|</span>
-                <span
-                  className={
-                    capabilities.llm_explanations_available
-                      ? 'text-indigo-600 dark:text-indigo-400'
-                      : 'text-app-text-secondary'
-                  }
-                >
-                  LLM: {capabilities.llm_explanations_available ? 'On' : 'Off'}
-                </span>
-              </div>
-            )}
 
             <ThemeToggle compact />
           </div>

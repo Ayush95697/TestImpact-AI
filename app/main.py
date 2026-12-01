@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 from typing import Dict, List
 
 from dotenv import load_dotenv
@@ -33,6 +34,8 @@ from app.models import (  # noqa: F401
     Defect,
     FileChange,
     GitHubAnalysisJob,
+    GitHubAnalysisStage,
+    GitHubAnalysisTask,
     GitHubCommit,
     Module,
     PullRequest,
@@ -56,6 +59,10 @@ from app.routers import (
     system_router,
     test_cases_router,
     test_executions_router,
+)
+from app.services.github_analysis_worker import (
+    start_github_analysis_worker,
+    stop_github_analysis_worker,
 )
 
 
@@ -87,10 +94,20 @@ def get_allowed_cors_origins() -> List[str]:
 Base.metadata.create_all(bind=engine)
 
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    start_github_analysis_worker()
+    try:
+        yield
+    finally:
+        stop_github_analysis_worker()
+
+
 app = FastAPI(
     title="TestImpact AI",
     description="AI-powered Regression Test Impact Analysis",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 

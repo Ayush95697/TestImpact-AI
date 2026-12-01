@@ -287,11 +287,13 @@ Double-click `run_server.bat` or run it from PowerShell to validate dependencies
 
 ### Manual Startup (Two Separate Terminals)
 
-#### Terminal 1 — Start FastAPI Backend (`http://127.0.0.1:8000`)
+#### Terminal 1 — Start FastAPI Backend and its analysis worker (`http://127.0.0.1:8000`)
 ```powershell
 # From testimpact-ai/ (with .venv activated)
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
+
+The backend lifespan starts a database-polling GitHub analysis worker automatically. No separate worker command is needed.
 
 #### Terminal 2 — Start React Frontend (`http://127.0.0.1:5173`)
 ```powershell
@@ -333,6 +335,14 @@ npm run build
 5. **Generate / Fetch Grounded LLM Explanation (Optional)**:
    - `POST /analysis-runs/{analysis_run_id}/explain`
    - `GET /analysis-runs/{analysis_run_id}/explanation`
+
+### GitHub Pull Request Analysis
+1. `POST /analyze-pr` validates the registered repository and PR number, persists a `QUEUED` task, and returns `202 Accepted` with a job ID and status/results URLs. It does not call GitHub or run analysis.
+2. The background worker runs PR import, file classification, changed-file AST analysis, repository indexing, dependency analysis, and finalization in order.
+3. Poll `GET /analysis-jobs/{job_id}` for status, current stage, progress, warnings, errors, metrics, and stage timestamps.
+4. Read saved intermediate and final results from `GET /analysis-jobs/{job_id}/results`. Results are available as each stage completes.
+
+The legacy imported-PR resource remains available at `GET /repositories/{repository_id}/pull-requests/{pr_number}`. The `POST /analyze-pr` response is now asynchronous; frontend polling/display changes are not included yet.
 
 ---
 

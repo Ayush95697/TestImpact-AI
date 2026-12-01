@@ -4,11 +4,6 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { ToastProvider } from './contexts/ToastContext';
 import { MainLayout } from './layouts/MainLayout';
-import { DashboardPage } from './pages/DashboardPage';
-import { ProjectsPage } from './pages/ProjectsPage';
-import { ChangeRequestsPage } from './pages/ChangeRequestsPage';
-import { ImpactAnalysisPage } from './pages/ImpactAnalysisPage';
-import { AnalysisHistoryPage } from './pages/AnalysisHistoryPage';
 import { AboutPage } from './pages/AboutPage';
 import { GitHubIntegrationPage } from './pages/GitHubIntegrationPage';
 
@@ -29,15 +24,10 @@ export const App: React.FC = () => {
           <BrowserRouter>
             <MainLayout>
               <Routes>
-                <Route path="/" element={<DashboardPage />} />
-                <Route path="/projects" element={<ProjectsPage />} />
-                <Route path="/change-requests" element={<ChangeRequestsPage />} />
-                <Route path="/impact-analysis" element={<ImpactAnalysisPage />} />
-                <Route path="/impact-analysis/:runId" element={<ImpactAnalysisPage />} />
-                <Route path="/analysis-history" element={<AnalysisHistoryPage />} />
+                <Route path="/" element={<Navigate to="/github" replace />} />
                 <Route path="/github" element={<GitHubIntegrationPage />} />
                 <Route path="/about" element={<AboutPage />} />
-                <Route path="*" element={<Navigate to="/" replace />} />
+                <Route path="*" element={<Navigate to="/github" replace />} />
               </Routes>
             </MainLayout>
           </BrowserRouter>

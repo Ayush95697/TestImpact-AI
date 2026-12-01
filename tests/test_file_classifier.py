@@ -10,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 from app.database import Base, get_db
 from app.main import app
 from app.models.github import Repository
+from app.services.github_analysis_worker import GitHubAnalysisWorker
 from app.services.file_classifier import classify_file, process_changed_file, process_changed_files
 
 
@@ -180,7 +181,7 @@ class TestFileClassifier(unittest.TestCase):
         self.assertFalse(results[2]["is_excluded"])
         self.assertTrue(results[4]["is_excluded"])
 
-    @patch("app.routers.github.GitHubService")
+    @patch("app.services.github_analysis_worker.GitHubService")
     def test_pr_workflow_returns_processed_files_and_retrieves_them(self, github_service_class):
         repository = Repository(
             owner="octocat",
@@ -227,8 +228,15 @@ class TestFileClassifier(unittest.TestCase):
             "/analyze-pr",
             json={"repository": "octocat/test-impact", "pr_number": 7},
         )
-        self.assertEqual(response.status_code, 200, response.text)
-        processed = response.json()["processed_files"]
+        self.assertEqual(response.status_code, 202, response.text)
+        accepted = response.json()
+        worker = GitHubAnalysisWorker(session_factory=self.TestingSessionLocal)
+        self.assertEqual(worker._claim_task(), accepted["job_id"])
+        worker._process_task(accepted["job_id"])
+
+        results = self.client.get(accepted["results_url"])
+        self.assertEqual(results.status_code, 200, results.text)
+        processed = results.json()["analysis"]["processed_files"]
         self.assertEqual(processed[0]["classification"], "test")
         self.assertEqual(processed[0]["patch"], "@@ payment test")
         self.assertEqual(processed[1]["classification"], "generated")

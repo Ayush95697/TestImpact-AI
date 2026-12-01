@@ -290,13 +290,180 @@ export interface AnalyzePullRequestRequest {
   pr_number: number;
 }
 
-export interface AnalyzePullRequestResponse {
+export interface AnalysisJobAcceptedResponse {
+  job_id: string;
+  status: 'QUEUED';
+  repository_id: number;
+  repository: string;
+  pr_number: number;
+  status_url: string;
+  results_url: string;
+}
+
+export type AnalysisJobStatus =
+  | 'QUEUED'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'PARTIALLY_COMPLETED'
+  | 'FAILED'
+  | 'EMPTY_DIFF';
+
+export interface AnalysisStageStatusResponse {
+  stage_key: string;
+  status: string;
+  progress: number;
+  warnings: string[];
+  errors: string[];
+  metrics: Record<string, unknown>;
+  result_available: boolean;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface AnalysisJobStatusResponse {
+  job_id: string;
+  repository_id: number;
+  repository: string;
+  pr_number: number;
+  analysis_job_id: string | null;
+  status: AnalysisJobStatus;
+  current_stage: string | null;
+  progress: number;
+  warnings: string[];
+  errors: string[];
+  metrics: Record<string, unknown>;
+  attempt_count: number;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  stages: AnalysisStageStatusResponse[];
+}
+
+export interface AnalysisJobResultsResponse {
+  job_id: string;
+  status: AnalysisJobStatus;
+  current_stage: string | null;
+  progress: number;
+  analysis: GitHubPRAnalysisResult | null;
+  stages: Record<string, Record<string, unknown> | null>;
+}
+
+export interface GitHubPRAnalysisResult {
   repository: string;
   pr_number: number;
   analysis_job_id: string;
   changed_files: string[];
+  processed_files: ProcessedFileResult[];
   commits: string[];
-  status: 'READY_FOR_AST_ANALYSIS';
+  status: AnalysisJobStatus;
+  base_commit: string | null;
+  head_commit: string | null;
+  classification_summary: Record<string, number>;
+  ast_analysis: {
+    analysis_job_id: string;
+    base_commit: string | null;
+    head_commit: string | null;
+    files: ASTFileAnalysisResult[];
+  };
+  dependency_analysis: DependencyAnalysisResult | null;
+  errors: string[];
+  warnings: string[];
+}
+
+export interface ProcessedFileResult {
+  file_path: string;
+  file_name: string;
+  file_extension: string;
+  previous_filename: string | null;
+  change_type: string;
+  additions: number;
+  deletions: number;
+  patch: string | null;
+  language: string | null;
+  classification: string;
+  is_ast_eligible: boolean;
+  is_excluded: boolean;
+  exclusion_reason: string | null;
+}
+
+export interface ASTSymbolChange {
+  name: string;
+  type: 'function' | 'class' | 'method';
+  stable_id: string;
+  change_type: 'added' | 'modified' | 'deleted';
+  start_line: number;
+  end_line: number;
+  parameters: string[];
+}
+
+export interface ASTFileAnalysisResult {
+  file_path: string;
+  previous_filename: string | null;
+  language: string | null;
+  change_type: string;
+  parse_status: 'success' | 'syntax_error' | 'source_missing' | 'skipped' | 'error';
+  symbols: ASTSymbolChange[];
+  imports: Array<{
+    module: string;
+    statement: string;
+    change_type: 'added' | 'modified' | 'deleted' | 'unchanged';
+    start_line: number;
+  }>;
+  error: string | null;
+}
+
+export interface DependencyNode {
+  id: string;
+  file_path: string;
+  name: string;
+  type: 'function' | 'class' | 'method';
+  stable_id: string;
+  start_line: number;
+  end_line: number;
+  parameters: string[];
+  language: string;
+}
+
+export interface DependencyEdge {
+  caller: string;
+  callee: string;
+  kind: 'call';
+  evidence: {
+    file_path: string;
+    start_line: number;
+    statement: string;
+  };
+}
+
+export interface DependencyAnalysisResult {
+  status: 'COMPLETED' | 'PARTIALLY_COMPLETED' | 'FAILED';
+  changed_symbols: Array<{
+    file_path: string;
+    name: string;
+    type: 'function' | 'class' | 'method';
+    stable_id: string;
+    change_type: 'added' | 'modified' | 'deleted';
+    node_id: string;
+  }>;
+  symbol_registry: DependencyNode[];
+  dependency_nodes: DependencyNode[];
+  dependency_edges: DependencyEdge[];
+  direct_callers: Record<string, string[]>;
+  direct_callees: Record<string, string[]>;
+  transitive_relationships: Record<string, string[]>;
+  dependency_paths: Array<{ from: string; to: string; path: string[] }>;
+  unresolved_relationships: Array<{
+    file_path: string;
+    from: string | null;
+    target: string;
+    reason: string;
+    statement: string;
+    start_line: number;
+    candidate_ids: string[];
+  }>;
+  warnings: string[];
+  limitations: string[];
 }
 
 export interface ImportedChangedFile {

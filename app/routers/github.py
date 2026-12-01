@@ -1,4 +1,5 @@
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func
@@ -6,23 +7,26 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models.github import PullRequest, Repository
+from app.models.github import (
+    GitHubAnalysisTask,
+    PullRequest,
+    Repository,
+)
 from app.schemas.github import (
-    ASTFileAnalysisResponse,
+    AnalysisJobAcceptedResponse,
+    AnalysisJobResultsResponse,
+    AnalysisJobStatusResponse,
+    AnalysisStageStatusResponse,
     AnalyzePRRequest,
-    AnalyzePRResponse,
     FileChangeResponse,
     GitHubConnectionResponse,
     ProcessedFileResponse,
-    PullRequestASTAnalysisResponse,
-    DependencyAnalysisResponse,
     PullRequestResponse,
     RepositoryCreate,
     RepositoryResponse,
 )
 from app.services.file_classifier import process_changed_files
 from app.services.github_service import GitHubService, GitHubServiceError
-from app.services.pipeline_orchestrator import run_github_pr_pipeline
 
 router = APIRouter(tags=["GitHub"])
 
@@ -97,44 +101,102 @@ def verify_github_connection(
     return GitHubConnectionResponse(connected=True, login=user["login"], provider=provider)
 
 
-@router.post("/analyze-pr", response_model=AnalyzePRResponse)
-def analyze_pull_request(request: AnalyzePRRequest, db: Session = Depends(get_db)) -> AnalyzePRResponse:
+@router.post(
+    "/analyze-pr",
+    response_model=AnalysisJobAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def analyze_pull_request(
+    request: AnalyzePRRequest,
+    db: Session = Depends(get_db),
+) -> AnalysisJobAcceptedResponse:
     repository = _find_repository(db, request.repository)
-    try:
-        service = GitHubService(repository_url=repository.url, provider=repository.provider)
-        result = run_github_pr_pipeline(
-            db,
-            repository,
-            request.pr_number,
-            service,
-        )
-    except GitHubServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    task = GitHubAnalysisTask(
+        id=str(uuid4()),
+        repository_id=repository.id,
+        pr_number=request.pr_number,
+        status="QUEUED",
+        progress=0,
+    )
+    db.add(task)
+    db.commit()
+    return AnalysisJobAcceptedResponse(
+        job_id=task.id,
+        status="QUEUED",
+        repository_id=repository.id,
+        repository=repository.full_name,
+        pr_number=request.pr_number,
+        status_url=f"/analysis-jobs/{task.id}",
+        results_url=f"/analysis-jobs/{task.id}/results",
+    )
 
-    return AnalyzePRResponse(
-        repository=result["repository"],
-        pr_number=result["pr_number"],
-        analysis_job_id=result["analysis_job_id"],
-        changed_files=result["changed_files"],
-        processed_files=[ProcessedFileResponse(**item) for item in result["processed_files"]],
-        commits=result["commits"],
-        status=result["status"],
-        ast_analysis=PullRequestASTAnalysisResponse(
-            analysis_job_id=result["analysis_job_id"],
-            base_commit=result["base_commit"],
-            head_commit=result["head_commit"],
-            files=[ASTFileAnalysisResponse(**item) for item in result["ast_analysis"]["files"]],
-        ),
-        base_commit=result["base_commit"],
-        head_commit=result["head_commit"],
-        classification_summary=result["classification_summary"],
-        dependency_analysis=(
-            DependencyAnalysisResponse(**result["dependency_analysis"])
-            if result["dependency_analysis"] is not None
-            else None
-        ),
-        errors=result["errors"],
-        warnings=result["warnings"],
+
+@router.get(
+    "/analysis-jobs/{job_id}",
+    response_model=AnalysisJobStatusResponse,
+)
+def get_analysis_job_status(
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> AnalysisJobStatusResponse:
+    task = _find_analysis_task(db, job_id)
+    repository = db.get(Repository, task.repository_id)
+    if repository is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Analysis repository was not found")
+    return AnalysisJobStatusResponse(
+        job_id=task.id,
+        repository_id=repository.id,
+        repository=repository.full_name,
+        pr_number=task.pr_number,
+        analysis_job_id=task.analysis_job_id,
+        status=task.status,
+        current_stage=task.current_stage,
+        progress=task.progress,
+        warnings=task.warnings or [],
+        errors=task.errors or [],
+        metrics=task.metrics or {},
+        attempt_count=task.attempt_count,
+        created_at=task.created_at,
+        started_at=task.started_at,
+        finished_at=task.finished_at,
+        stages=[
+            AnalysisStageStatusResponse(
+                stage_key=stage.stage_key,
+                status=stage.status,
+                progress=stage.progress,
+                warnings=stage.warnings or [],
+                errors=stage.errors or [],
+                metrics=stage.metrics or {},
+                result_available=stage.result is not None,
+                created_at=stage.created_at,
+                started_at=stage.started_at,
+                finished_at=stage.finished_at,
+            )
+            for stage in task.stages
+        ],
+    )
+
+
+@router.get(
+    "/analysis-jobs/{job_id}/results",
+    response_model=AnalysisJobResultsResponse,
+)
+def get_analysis_job_results(
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> AnalysisJobResultsResponse:
+    task = _find_analysis_task(db, job_id)
+    stage_results = {
+        stage.stage_key: stage.result
+        for stage in task.stages
+    }
+    return AnalysisJobResultsResponse(
+        job_id=task.id,
+        status=task.status,
+        current_stage=task.current_stage,
+        progress=task.progress,
+        analysis=_build_persisted_analysis(db, task, stage_results),
+        stages=stage_results,
     )
 
 
@@ -196,3 +258,57 @@ def _find_repository(db: Session, repository_name: str) -> Repository:
     if repository is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Repository '{repository_name}' is not registered")
     return repository
+
+
+def _find_analysis_task(db: Session, job_id: str) -> GitHubAnalysisTask:
+    task = db.query(GitHubAnalysisTask).filter(
+        GitHubAnalysisTask.id == job_id
+    ).first()
+    if task is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"Analysis job '{job_id}' was not found")
+    return task
+
+
+def _build_persisted_analysis(
+    db: Session,
+    task: GitHubAnalysisTask,
+    stage_results: Dict[str, Optional[Dict[str, Any]]],
+) -> Optional[Dict[str, Any]]:
+    imported = stage_results.get("pr_import")
+    classification = stage_results.get("file_classification")
+    ast_result = stage_results.get("ast_analysis")
+    if not imported or not classification or not ast_result:
+        return None
+
+    repository = db.get(Repository, task.repository_id)
+    if repository is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Analysis repository was not found")
+    dependency_result = stage_results.get("dependency_analysis")
+    if dependency_result and dependency_result.get("status") == "EMPTY_DIFF":
+        dependency_result = None
+
+    return {
+        "repository": repository.full_name,
+        "pr_number": task.pr_number,
+        "analysis_job_id": imported.get("analysis_job_id"),
+        "changed_files": [
+            item["file_path"] for item in imported.get("changed_files", [])
+        ],
+        "processed_files": classification.get("processed_files", []),
+        "commits": [
+            item["commit_sha"] for item in imported.get("commits", [])
+        ],
+        "status": task.status,
+        "base_commit": imported.get("base_commit"),
+        "head_commit": imported.get("head_commit"),
+        "classification_summary": classification.get("classification_summary", {}),
+        "ast_analysis": {
+            "analysis_job_id": imported.get("analysis_job_id"),
+            "base_commit": imported.get("base_commit"),
+            "head_commit": imported.get("head_commit"),
+            "files": ast_result.get("files", []),
+        },
+        "dependency_analysis": dependency_result,
+        "errors": task.errors or [],
+        "warnings": task.warnings or [],
+    }

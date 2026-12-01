@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -28,6 +28,9 @@ class Repository(Base):
     )
     commits: Mapped[List["GitHubCommit"]] = relationship(
         "GitHubCommit", back_populates="repository", cascade="all, delete-orphan"
+    )
+    analysis_tasks: Mapped[List["GitHubAnalysisTask"]] = relationship(
+        "GitHubAnalysisTask", back_populates="repository", cascade="all, delete-orphan"
     )
 
     @property
@@ -122,3 +125,65 @@ class GitHubAnalysisJob(Base):
     )
 
     pull_request: Mapped["PullRequest"] = relationship("PullRequest", back_populates="analysis_jobs")
+
+
+class GitHubAnalysisTask(Base):
+    __tablename__ = "github_analysis_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    repository_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("repositories.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    pr_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    analysis_job_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("github_analysis_jobs.id", ondelete="SET NULL"), nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(40), nullable=False, index=True, default="QUEUED")
+    current_stage: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    warnings: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    errors: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    worker_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+        index=True,
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    repository: Mapped["Repository"] = relationship("Repository", back_populates="analysis_tasks")
+    stages: Mapped[List["GitHubAnalysisStage"]] = relationship(
+        "GitHubAnalysisStage", back_populates="task", cascade="all, delete-orphan",
+        order_by="GitHubAnalysisStage.id",
+    )
+
+
+class GitHubAnalysisStage(Base):
+    __tablename__ = "github_analysis_stages"
+    __table_args__ = (
+        UniqueConstraint("task_id", "stage_key", name="uq_github_analysis_stage_key"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("github_analysis_tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    stage_key: Mapped[str] = mapped_column(String(50), nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    progress: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    result: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True)
+    warnings: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    errors: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    task: Mapped["GitHubAnalysisTask"] = relationship("GitHubAnalysisTask", back_populates="stages")

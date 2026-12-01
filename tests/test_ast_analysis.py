@@ -1,5 +1,5 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
@@ -11,7 +11,13 @@ from sqlalchemy.pool import StaticPool
 
 from app.database import Base, get_db
 from app.main import app
-from app.models.github import FileChange, GitHubCommit, PullRequest, Repository
+from app.models.github import (
+    FileChange,
+    GitHubAnalysisTask,
+    GitHubCommit,
+    PullRequest,
+    Repository,
+)
 from app.routers.github import register_repository
 from app.schemas.github import RepositoryCreate
 from app.services.ast_analysis import (
@@ -24,6 +30,7 @@ from app.services.dependency_analysis import (
     build_repository_symbol_index,
 )
 from app.services.file_classifier import process_changed_file
+from app.services.github_analysis_worker import GitHubAnalysisWorker
 from app.services.github_service import GitHubService, GitHubServiceError
 from app.services.pipeline_orchestrator import run_github_pr_pipeline
 
@@ -65,6 +72,19 @@ class TestASTAnalysis(unittest.TestCase):
 
     def tearDown(self):
         self.db.close()
+
+    @patch("app.main.stop_github_analysis_worker")
+    @patch("app.main.start_github_analysis_worker")
+    def test_application_lifespan_starts_and_stops_analysis_worker(
+        self,
+        start_worker,
+        stop_worker,
+    ):
+        with TestClient(app) as client:
+            response = client.get("/health")
+            self.assertEqual(response.status_code, 200)
+        start_worker.assert_called_once_with()
+        stop_worker.assert_called_once_with()
 
     def test_repository_integrity_error_remains_a_conflict_response(self):
         db = MagicMock()
@@ -906,7 +926,7 @@ class TestASTAnalysis(unittest.TestCase):
             )
         )
 
-    @patch("app.routers.github.GitHubService")
+    @patch("app.services.github_analysis_worker.GitHubService")
     def test_pr_import_serializes_dependency_result_and_truncated_index_warning(
         self, github_service_class
     ):
@@ -965,8 +985,35 @@ class TestASTAnalysis(unittest.TestCase):
             "/analyze-pr",
             json={"repository": "octocat/ast-demo", "pr_number": 12},
         )
-        self.assertEqual(response.status_code, 200, response.text)
-        data = response.json()
+        self.assertEqual(response.status_code, 202, response.text)
+        github_service_class.assert_not_called()
+        accepted = response.json()
+        self.assertEqual(accepted["status"], "QUEUED")
+        self.assertEqual(accepted["repository"], "octocat/ast-demo")
+
+        worker = GitHubAnalysisWorker(session_factory=self.TestingSessionLocal)
+        self.assertEqual(worker._claim_task(), accepted["job_id"])
+        worker._process_task(accepted["job_id"])
+
+        status_response = self.client.get(accepted["status_url"])
+        self.assertEqual(status_response.status_code, 200, status_response.text)
+        self.assertEqual(status_response.json()["status"], "PARTIALLY_COMPLETED")
+        self.assertEqual(status_response.json()["progress"], 100)
+        self.assertEqual(
+            [stage["stage_key"] for stage in status_response.json()["stages"]],
+            [
+                "pr_import",
+                "file_classification",
+                "ast_analysis",
+                "repository_indexing",
+                "dependency_analysis",
+                "finalization",
+            ],
+        )
+
+        results_response = self.client.get(accepted["results_url"])
+        self.assertEqual(results_response.status_code, 200, results_response.text)
+        data = results_response.json()["analysis"]
         dependency_result = data["dependency_analysis"]
         ast_result = data["ast_analysis"]
         self.assertEqual(data["status"], "PARTIALLY_COMPLETED")
@@ -993,6 +1040,72 @@ class TestASTAnalysis(unittest.TestCase):
             ast_result["files"][0]["symbols"][0]["change_type"],
             "modified",
         )
+        self.assertTrue(
+            results_response.json()["stages"]["repository_indexing"]["files"]
+        )
+
+    @patch("app.services.github_analysis_worker.GitHubService")
+    def test_queued_job_records_github_import_failure(self, github_service_class):
+        repository = Repository(
+            owner="octocat",
+            name="ast-demo",
+            url="https://github.com/octocat/ast-demo",
+            default_branch="main",
+            provider="github_cloud",
+        )
+        self.db.add(repository)
+        self.db.commit()
+
+        response = self.client.post(
+            "/analyze-pr",
+            json={"repository": "octocat/ast-demo", "pr_number": 19},
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        accepted = response.json()
+        github_service_class.return_value.fetch_pull_request.side_effect = (
+            GitHubServiceError(503, "GitHub API request timed out")
+        )
+
+        worker = GitHubAnalysisWorker(session_factory=self.TestingSessionLocal)
+        self.assertEqual(worker._claim_task(), accepted["job_id"])
+        with self.assertLogs("app.services.github_analysis_worker", level="ERROR"):
+            worker._process_task(accepted["job_id"])
+
+        status_response = self.client.get(accepted["status_url"])
+        self.assertEqual(status_response.status_code, 200, status_response.text)
+        status_data = status_response.json()
+        self.assertEqual(status_data["status"], "FAILED")
+        self.assertIn("GitHub API request timed out", status_data["errors"])
+        self.assertEqual(status_data["stages"][0]["stage_key"], "pr_import")
+        self.assertEqual(status_data["stages"][0]["status"], "FAILED")
+
+    def test_worker_reclaims_expired_task_lease(self):
+        repository = Repository(
+            owner="octocat",
+            name="ast-demo",
+            url="https://github.com/octocat/ast-demo",
+            default_branch="main",
+            provider="github_cloud",
+        )
+        self.db.add(repository)
+        self.db.flush()
+        task = GitHubAnalysisTask(
+            id="expired-lease-job",
+            repository_id=repository.id,
+            pr_number=20,
+            status="RUNNING",
+            worker_id="previous-worker",
+            attempt_count=1,
+            lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
+        )
+        self.db.add(task)
+        self.db.commit()
+
+        worker = GitHubAnalysisWorker(session_factory=self.TestingSessionLocal)
+        self.assertEqual(worker._claim_task(), task.id)
+        self.db.refresh(task)
+        self.assertEqual(task.worker_id, worker.worker_id)
+        self.assertEqual(task.attempt_count, 2)
 
     def test_pipeline_preserves_partial_result_when_ast_parsing_fails(self):
         repository = Repository(
@@ -1448,11 +1561,17 @@ class TestASTAnalysis(unittest.TestCase):
         service.fetch_diff.return_value = "new diff"
         service.fetch_repository_tree.return_value = ([], False)
         service.fetch_file_content.return_value = "def new():\n    return True\n"
-        with patch.object(
-            self.db,
-            "commit",
-            side_effect=IntegrityError("insert", {}, Exception("duplicate")),
-        ):
+        original_commit = self.db.commit
+        commit_count = 0
+
+        def fail_import_commit():
+            nonlocal commit_count
+            commit_count += 1
+            if commit_count == 2:
+                raise IntegrityError("insert", {}, Exception("duplicate"))
+            original_commit()
+
+        with patch.object(self.db, "commit", side_effect=fail_import_commit):
             with self.assertRaises(GitHubServiceError) as raised:
                 run_github_pr_pipeline(self.db, repository, 23, service)
         self.assertEqual(raised.exception.status_code, 409)

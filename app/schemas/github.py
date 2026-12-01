@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator, model_validator
@@ -230,6 +230,64 @@ class AnalyzePRResponse(BaseModel):
     dependency_analysis: Optional[DependencyAnalysisResponse] = None
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+
+
+class AnalysisJobAcceptedResponse(BaseModel):
+    job_id: str
+    status: Literal["QUEUED"]
+    repository_id: int
+    repository: str
+    pr_number: int
+    status_url: str
+    results_url: str
+
+
+class AnalysisStageStatusResponse(BaseModel):
+    stage_key: str
+    status: str
+    progress: int
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    result_available: bool
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+
+
+class AnalysisJobStatusResponse(BaseModel):
+    job_id: str
+    repository_id: int
+    repository: str
+    pr_number: int
+    analysis_job_id: Optional[str] = None
+    status: Literal[
+        "QUEUED",
+        "RUNNING",
+        "COMPLETED",
+        "PARTIALLY_COMPLETED",
+        "FAILED",
+        "EMPTY_DIFF",
+    ]
+    current_stage: Optional[str] = None
+    progress: int
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    attempt_count: int
+    created_at: datetime
+    started_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+    stages: list[AnalysisStageStatusResponse] = Field(default_factory=list)
+
+
+class AnalysisJobResultsResponse(BaseModel):
+    job_id: str
+    status: str
+    current_stage: Optional[str] = None
+    progress: int
+    analysis: Optional[dict[str, Any]] = None
+    stages: dict[str, Optional[dict[str, Any]]] = Field(default_factory=dict)
 
 
 class GitHubConnectionResponse(BaseModel):

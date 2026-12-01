@@ -6,6 +6,8 @@ from app.models.defect import Defect
 from app.models.github import (
     FileChange,
     GitHubAnalysisJob,
+    GitHubAnalysisStage,
+    GitHubAnalysisTask,
     GitHubCommit,
     PullRequest,
     Repository,
@@ -34,5 +36,7 @@ __all__ = [
     "GitHubCommit",
     "FileChange",
     "GitHubAnalysisJob",
+    "GitHubAnalysisTask",
+    "GitHubAnalysisStage",
     "pull_request_commits",
 ]
