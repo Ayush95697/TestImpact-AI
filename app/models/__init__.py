@@ -9,6 +9,9 @@ from app.models.github import (
     GitHubAnalysisStage,
     GitHubAnalysisTask,
     GitHubCommit,
+    GitHubDependencyGraphEdge,
+    GitHubDependencyGraphNode,
+    GitHubDependencyImpactMetric,
     PullRequest,
     Repository,
 )
@@ -38,5 +41,8 @@ __all__ = [
     "GitHubAnalysisJob",
     "GitHubAnalysisTask",
     "GitHubAnalysisStage",
+    "GitHubDependencyGraphNode",
+    "GitHubDependencyGraphEdge",
+    "GitHubDependencyImpactMetric",
     "pull_request_commits",
 ]

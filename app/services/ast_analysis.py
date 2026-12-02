@@ -22,6 +22,8 @@ class ParsedSourceArtifact:
     parsed_source: Optional[ParsedSource]
     parse_status: str
     error: Optional[str] = None
+    base_commit_sha: Optional[str] = None
+    base_parsed_source: Optional[ParsedSource] = None
 
 
 class MissingSourceError(Exception):
@@ -96,6 +98,7 @@ def _analyze_file(
         commit_sha=head_commit,
         parsed_source=None,
         parse_status="skipped",
+        base_commit_sha=base_commit,
     )
 
     if not file_info.get("is_ast_eligible") or file_info.get("is_excluded"):
@@ -154,6 +157,7 @@ def _analyze_file(
             else None
         )
         artifact.parsed_source = head_structure
+        artifact.base_parsed_source = base_structure
 
         base_symbols = base_structure.symbols if base_structure else []
         head_symbols = head_structure.symbols if head_structure else []

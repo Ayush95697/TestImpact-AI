@@ -389,7 +389,7 @@ export interface ProcessedFileResult {
 
 export interface ASTSymbolChange {
   name: string;
-  type: 'function' | 'class' | 'method';
+  type: 'function' | 'class' | 'interface' | 'method';
   stable_id: string;
   change_type: 'added' | 'modified' | 'deleted';
   start_line: number;
@@ -417,23 +417,54 @@ export interface DependencyNode {
   id: string;
   file_path: string;
   name: string;
-  type: 'function' | 'class' | 'method';
+  type: 'function' | 'class' | 'interface' | 'method';
   stable_id: string;
   start_line: number;
   end_line: number;
   parameters: string[];
   language: string;
+  module_id: string | null;
+  module_path: string | null;
+  component_id: string | null;
+  component_name: string | null;
 }
 
 export interface DependencyEdge {
+  id: string;
   caller: string;
   callee: string;
   kind: 'call';
+  confidence: 'HIGH' | 'MEDIUM' | 'LOW';
+  resolution_method: string;
   evidence: {
+    source_symbol: string | null;
+    target_symbol: string | null;
     file_path: string;
+    target_file_path: string | null;
     start_line: number;
     statement: string;
+    import_statement: string | null;
   };
+}
+
+export interface DependencyImpactMetrics {
+  direct_caller_count: number;
+  direct_callee_count: number;
+  impacted_symbol_ids: string[];
+  impacted_symbol_count: number;
+  impacted_files: string[];
+  impacted_file_count: number;
+  impacted_class_ids: string[];
+  impacted_class_count: number;
+  impacted_module_ids: string[];
+  impacted_module_count: number;
+  impacted_component_ids: string[];
+  impacted_component_count: number;
+  impact_depth: number;
+  depth_by_symbol: Record<string, number>;
+  breadth_by_depth: Record<string, number>;
+  forward_dependency_count: number;
+  impact_radius: number;
 }
 
 export interface DependencyAnalysisResult {
@@ -441,7 +472,7 @@ export interface DependencyAnalysisResult {
   changed_symbols: Array<{
     file_path: string;
     name: string;
-    type: 'function' | 'class' | 'method';
+    type: 'function' | 'class' | 'interface' | 'method';
     stable_id: string;
     change_type: 'added' | 'modified' | 'deleted';
     node_id: string;
@@ -452,6 +483,7 @@ export interface DependencyAnalysisResult {
   direct_callers: Record<string, string[]>;
   direct_callees: Record<string, string[]>;
   transitive_relationships: Record<string, string[]>;
+  transitive_callers: Record<string, string[]>;
   dependency_paths: Array<{ from: string; to: string; path: string[] }>;
   unresolved_relationships: Array<{
     file_path: string;
@@ -461,9 +493,80 @@ export interface DependencyAnalysisResult {
     statement: string;
     start_line: number;
     candidate_ids: string[];
+    resolution_attempts: string[];
+    confidence: 'AMBIGUOUS' | 'UNRESOLVED';
+  }>;
+  impact_by_symbol: Record<string, DependencyImpactMetrics>;
+  modules: Array<{ id: string; path: string; name: string; symbol_ids: string[] }>;
+  module_relationships: Array<{
+    source: string;
+    target: string;
+    relationship_type: 'DEPENDS_ON';
+    edge_count: number;
+    evidence_edge_ids: string[];
+  }>;
+  components: Array<{ id: string; name: string; symbol_ids: string[] }>;
+  component_relationships: Array<{
+    source: string;
+    target: string;
+    relationship_type: 'DEPENDS_ON';
+    edge_count: number;
+    evidence_edge_ids: string[];
+  }>;
+  containment_relationships: Array<{
+    source: string;
+    source_type: string;
+    target: string;
+    target_type: string;
+    relationship_type: 'CONTAINS';
+  }>;
+  graph_metrics: {
+    node_count: number;
+    edge_count: number;
+    resolved_relationship_count: number;
+    ambiguous_relationship_count: number;
+    unresolved_relationship_count: number;
+    module_count: number;
+    component_count: number;
+  };
+  deleted_symbol_impacts: Array<{
+    symbol: ASTSymbolChange & { file_path: string; node_id: string };
+    node: DependencyNode | null;
+    impact: DependencyImpactMetrics | null;
+    direct_caller_ids: string[];
+    caller_nodes: DependencyNode[];
+    relationships: DependencyEdge[];
   }>;
   warnings: string[];
   limitations: string[];
+}
+
+export interface DependencyTraversalResult {
+  job_id: string;
+  symbol_id: string;
+  direction: 'callers' | 'callees';
+  max_depth: number;
+  depth_by_symbol: Record<string, number>;
+  nodes: DependencyNode[];
+  relationships: DependencyEdge[];
+}
+
+export interface DependencyRelationshipGroup {
+  source: string;
+  target: string;
+  relationship_type: 'DEPENDS_ON';
+  edge_count: number;
+  evidence_edge_ids: string[];
+}
+
+export interface DependencyModulesResult {
+  modules: Array<{ id: string; path: string; name: string; symbol_ids: string[] }>;
+  relationships: DependencyRelationshipGroup[];
+}
+
+export interface DependencyComponentsResult {
+  components: Array<{ id: string; name: string; symbol_ids: string[] }>;
+  relationships: DependencyRelationshipGroup[];
 }
 
 export interface ImportedChangedFile {

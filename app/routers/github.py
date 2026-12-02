@@ -1,4 +1,5 @@
-from typing import Any, Dict, List, Optional
+from collections import deque
+from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -9,6 +10,9 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.github import (
     GitHubAnalysisTask,
+    GitHubDependencyGraphEdge,
+    GitHubDependencyGraphNode,
+    GitHubDependencyImpactMetric,
     PullRequest,
     Repository,
 )
@@ -200,6 +204,256 @@ def get_analysis_job_results(
     )
 
 
+@router.get("/analysis-jobs/{job_id}/dependencies")
+def get_dependency_graph(
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    return _get_dependency_result(db, job_id)
+
+
+@router.get("/analysis-jobs/{job_id}/dependencies/impact")
+def get_dependency_impact(
+    job_id: str,
+    symbol_id: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    task = _find_analysis_task(db, job_id)
+    persisted_impact = db.query(GitHubDependencyImpactMetric).filter(
+        GitHubDependencyImpactMetric.task_id == task.id,
+        GitHubDependencyImpactMetric.symbol_id == symbol_id,
+        GitHubDependencyImpactMetric.snapshot == "head",
+    ).first()
+    if persisted_impact is None:
+        persisted_impact = db.query(GitHubDependencyImpactMetric).filter(
+            GitHubDependencyImpactMetric.task_id == task.id,
+            GitHubDependencyImpactMetric.symbol_id == symbol_id,
+            GitHubDependencyImpactMetric.snapshot == "base",
+        ).first()
+    if persisted_impact is not None:
+        impact = dict(persisted_impact.payload)
+        impact.pop("symbol", None)
+        impact.pop("direct_caller_ids", None)
+        return {"symbol_id": symbol_id, **impact}
+
+    dependency = _get_dependency_result(db, job_id)
+    impact = dependency.get("impact_by_symbol", {}).get(symbol_id)
+    if impact is None:
+        deleted_impact = next(
+            (
+                item.get("impact")
+                for item in dependency.get("deleted_symbol_impacts", [])
+                if item.get("symbol", {}).get("node_id") == symbol_id
+            ),
+            None,
+        )
+        impact = deleted_impact
+    if impact is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Impact metrics were not found for this symbol")
+    return {"symbol_id": symbol_id, **impact}
+
+
+@router.get("/analysis-jobs/{job_id}/dependencies/traverse")
+def traverse_dependencies(
+    job_id: str,
+    symbol_id: str = Query(..., min_length=1),
+    direction: Literal["callers", "callees"] = Query("callers"),
+    max_depth: int = Query(5, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    task = _find_analysis_task(db, job_id)
+    base_impact = db.query(GitHubDependencyImpactMetric).filter(
+        GitHubDependencyImpactMetric.task_id == task.id,
+        GitHubDependencyImpactMetric.snapshot == "base",
+        GitHubDependencyImpactMetric.symbol_id == symbol_id,
+    ).first()
+    snapshot = "base" if base_impact is not None else "head"
+    root = db.query(GitHubDependencyGraphNode).filter(
+        GitHubDependencyGraphNode.task_id == task.id,
+        GitHubDependencyGraphNode.snapshot == snapshot,
+        GitHubDependencyGraphNode.node_id == symbol_id,
+    ).first()
+    if root is None and snapshot == "head":
+        root = db.query(GitHubDependencyGraphNode).filter(
+            GitHubDependencyGraphNode.task_id == task.id,
+            GitHubDependencyGraphNode.snapshot == "base",
+            GitHubDependencyGraphNode.node_id == symbol_id,
+        ).first()
+        if root is not None:
+            snapshot = "base"
+    if root is None:
+        dependency = _get_dependency_result(db, job_id)
+        legacy_nodes = {
+            node["id"]: node for node in dependency.get("dependency_nodes", [])
+        }
+        legacy_deleted = next(
+            (
+                item for item in dependency.get("deleted_symbol_impacts", [])
+                if item.get("symbol", {}).get("node_id") == symbol_id
+            ),
+            None,
+        )
+        if legacy_deleted:
+            legacy_nodes.update(
+                {
+                    node["id"]: node
+                    for node in legacy_deleted.get("caller_nodes", [])
+                    + ([legacy_deleted["node"]] if legacy_deleted.get("node") else [])
+                }
+            )
+        if symbol_id not in legacy_nodes:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Dependency symbol was not found")
+        # Older jobs have no normalized snapshot; retain their previous traversal behavior.
+        return _traverse_legacy_dependency_graph(
+            job_id, symbol_id, direction, max_depth, dependency, legacy_nodes, legacy_deleted
+        )
+
+    depths = {symbol_id: 0}
+    queue = deque([symbol_id])
+    relationships: dict[str, Dict[str, Any]] = {}
+    while queue:
+        current = queue.popleft()
+        if depths[current] >= max_depth:
+            continue
+        edge_query = db.query(GitHubDependencyGraphEdge).filter(
+            GitHubDependencyGraphEdge.task_id == task.id,
+            GitHubDependencyGraphEdge.snapshot == snapshot,
+            GitHubDependencyGraphEdge.relationship_type == "call",
+        )
+        if direction == "callers":
+            adjacent_edges = edge_query.filter(
+                GitHubDependencyGraphEdge.target_id == current
+            ).all()
+            neighbors = [(edge.source_id, edge) for edge in adjacent_edges]
+        else:
+            adjacent_edges = edge_query.filter(
+                GitHubDependencyGraphEdge.source_id == current
+            ).all()
+            neighbors = [(edge.target_id, edge) for edge in adjacent_edges]
+        for neighbor, edge in neighbors:
+            next_depth = depths[current] + 1
+            if neighbor not in depths:
+                depths[neighbor] = next_depth
+                queue.append(neighbor)
+            if depths[neighbor] == next_depth:
+                relationships[edge.edge_id] = edge.payload
+
+    nodes = db.query(GitHubDependencyGraphNode).filter(
+        GitHubDependencyGraphNode.task_id == task.id,
+        GitHubDependencyGraphNode.snapshot == snapshot,
+        GitHubDependencyGraphNode.node_id.in_(depths.keys()),
+    ).all()
+    nodes_by_id = {node.node_id: node.payload for node in nodes}
+    if symbol_id not in nodes_by_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Dependency symbol was not found")
+    reachable_ids = sorted(depths)
+    return {
+        "job_id": job_id,
+        "symbol_id": symbol_id,
+        "direction": direction,
+        "max_depth": max_depth,
+        "depth_by_symbol": depths,
+        "nodes": [nodes_by_id[node_id] for node_id in reachable_ids if node_id in nodes_by_id],
+        "relationships": list(relationships.values()),
+    }
+
+
+@router.get("/analysis-jobs/{job_id}/dependencies/evidence")
+def get_dependency_evidence(
+    job_id: str,
+    edge_id: str = Query(..., min_length=1),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    task = _find_analysis_task(db, job_id)
+    persisted_edge = db.query(GitHubDependencyGraphEdge).filter(
+        GitHubDependencyGraphEdge.task_id == task.id,
+        GitHubDependencyGraphEdge.edge_id == edge_id,
+    ).first()
+    edge = persisted_edge.payload if persisted_edge is not None else None
+    if edge is None:
+        dependency = _get_dependency_result(db, job_id)
+        edge = next(
+            (item for item in dependency.get("dependency_edges", []) if item.get("id") == edge_id),
+            None,
+        )
+        if edge is None:
+            edge = next(
+                (
+                    relationship
+                    for impact in dependency.get("deleted_symbol_impacts", [])
+                    for relationship in impact.get("relationships", [])
+                    if relationship.get("id") == edge_id
+                ),
+                None,
+            )
+    if edge is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Dependency evidence was not found")
+    return edge
+
+
+@router.get("/analysis-jobs/{job_id}/dependencies/modules")
+def get_dependency_modules(
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    dependency = _get_dependency_result(db, job_id)
+    return {
+        "modules": dependency.get("modules", []),
+        "relationships": dependency.get("module_relationships", []),
+    }
+
+
+@router.get("/analysis-jobs/{job_id}/dependencies/components")
+def get_dependency_components(
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    dependency = _get_dependency_result(db, job_id)
+    return {
+        "components": dependency.get("components", []),
+        "relationships": dependency.get("component_relationships", []),
+    }
+
+
+@router.get("/analysis-jobs/{job_id}/dependencies/ambiguities")
+def get_dependency_ambiguities(
+    job_id: str,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    dependency = _get_dependency_result(db, job_id)
+    unresolved = dependency.get("unresolved_relationships", [])
+    return {
+        "ambiguous": [item for item in unresolved if item.get("confidence") == "AMBIGUOUS"],
+        "unresolved": [item for item in unresolved if item.get("confidence") != "AMBIGUOUS"],
+    }
+
+
+@router.get("/analysis-jobs/{job_id}/dependencies/metrics")
+def get_dependency_metrics(
+    job_id: str,
+    symbol_id: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    dependency = _get_dependency_result(db, job_id)
+    metrics = dependency.get("impact_by_symbol", {})
+    if symbol_id is not None:
+        if symbol_id not in metrics:
+            deleted_impact = next(
+                (
+                    item.get("impact")
+                    for item in dependency.get("deleted_symbol_impacts", [])
+                    if item.get("symbol", {}).get("node_id") == symbol_id
+                ),
+                None,
+            )
+            if deleted_impact is None:
+                raise HTTPException(status.HTTP_404_NOT_FOUND, "Impact metrics were not found for this symbol")
+            metrics = {symbol_id: deleted_impact}
+        else:
+            metrics = {symbol_id: metrics[symbol_id]}
+    return {"graph": dependency.get("graph_metrics", {}), "symbols": metrics}
+
+
 @router.get("/repositories/{repository_id}/pull-requests/{pr_number}", response_model=PullRequestResponse)
 def get_imported_pull_request(repository_id: int, pr_number: int, db: Session = Depends(get_db)) -> PullRequestResponse:
     pull_request = db.query(PullRequest).filter(
@@ -267,6 +521,152 @@ def _find_analysis_task(db: Session, job_id: str) -> GitHubAnalysisTask:
     if task is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Analysis job '{job_id}' was not found")
     return task
+
+
+def _traverse_legacy_dependency_graph(
+    job_id: str,
+    symbol_id: str,
+    direction: Literal["callers", "callees"],
+    max_depth: int,
+    dependency: Dict[str, Any],
+    nodes: Dict[str, Dict[str, Any]],
+    deleted_impact: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    is_deleted = deleted_impact is not None
+    adjacency: Dict[str, list[str]] = {}
+    edge_by_pair: Dict[tuple[str, str], list[Dict[str, Any]]] = {}
+    source_edges = (
+        deleted_impact.get("relationships", [])
+        if is_deleted
+        else dependency.get("dependency_edges", [])
+    )
+    for edge in source_edges:
+        source, target = (
+            (edge["callee"], edge["caller"])
+            if direction == "callers"
+            else (edge["caller"], edge["callee"])
+        )
+        adjacency.setdefault(source, []).append(target)
+        edge_by_pair.setdefault((source, target), []).append(edge)
+
+    depths = {symbol_id: 0}
+    queue = deque([symbol_id])
+    while queue:
+        current = queue.popleft()
+        if depths[current] >= max_depth:
+            continue
+        for neighbor in adjacency.get(current, []):
+            if neighbor not in depths:
+                depths[neighbor] = depths[current] + 1
+                queue.append(neighbor)
+
+    relationships = []
+    for (source, target), edges in edge_by_pair.items():
+        if source in depths and target in depths and depths[target] == depths[source] + 1:
+            relationships.extend(edges)
+    reachable_ids = sorted(depths)
+    return {
+        "job_id": job_id,
+        "symbol_id": symbol_id,
+        "direction": direction,
+        "max_depth": max_depth,
+        "depth_by_symbol": depths,
+        "nodes": [nodes[node_id] for node_id in reachable_ids],
+        "relationships": relationships,
+    }
+
+
+def _get_dependency_result(db: Session, job_id: str) -> Dict[str, Any]:
+    task = _find_analysis_task(db, job_id)
+    stage = next(
+        (item for item in task.stages if item.stage_key == "dependency_analysis"),
+        None,
+    )
+    if stage is None or not stage.result or stage.result.get("status") == "EMPTY_DIFF":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Dependency analysis is not available for this job yet")
+
+    result = dict(stage.result)
+    node_rows = db.query(GitHubDependencyGraphNode).filter(
+        GitHubDependencyGraphNode.task_id == task.id
+    ).all()
+    edge_rows = db.query(GitHubDependencyGraphEdge).filter(
+        GitHubDependencyGraphEdge.task_id == task.id
+    ).all()
+    impact_rows = db.query(GitHubDependencyImpactMetric).filter(
+        GitHubDependencyImpactMetric.task_id == task.id
+    ).all()
+    if not node_rows and not edge_rows and not impact_rows:
+        return result
+
+    result["dependency_nodes"] = [
+        row.payload
+        for row in node_rows
+        if row.snapshot == "head"
+        and row.node_type in {"function", "class", "interface", "method", "symbol"}
+    ]
+    result["symbol_registry"] = result["dependency_nodes"]
+    result["modules"] = [
+        row.payload for row in node_rows if row.snapshot == "head" and row.node_type == "module"
+    ]
+    result["components"] = [
+        row.payload for row in node_rows if row.snapshot == "head" and row.node_type == "component"
+    ]
+    head_edges = [row for row in edge_rows if row.snapshot == "head"]
+    result["dependency_edges"] = [
+        row.payload for row in head_edges if row.relationship_type == "call"
+    ]
+    result["module_relationships"] = [
+        row.payload for row in head_edges if row.relationship_type == "module_dependency"
+    ]
+    result["component_relationships"] = [
+        row.payload for row in head_edges if row.relationship_type == "component_dependency"
+    ]
+    result["containment_relationships"] = [
+        row.payload for row in head_edges if row.relationship_type == "containment"
+    ]
+    result["impact_by_symbol"] = {
+        row.symbol_id: row.payload
+        for row in impact_rows
+        if row.snapshot == "head"
+    }
+
+    base_nodes = {
+        row.node_id: row.payload
+        for row in node_rows
+        if row.snapshot == "base"
+    }
+    base_edges = [
+        row.payload for row in edge_rows if row.snapshot == "base"
+    ]
+    base_impacts = {
+        row.symbol_id: row.payload
+        for row in impact_rows
+        if row.snapshot == "base"
+    }
+    for deleted in result.get("deleted_symbol_impacts", []):
+        symbol = deleted.get("symbol", {}) if isinstance(deleted, dict) else {}
+        symbol_id = symbol.get("node_id") if isinstance(symbol, dict) else None
+        if not isinstance(symbol_id, str):
+            continue
+        deleted["node"] = base_nodes.get(symbol_id, deleted.get("node"))
+        base_impact = base_impacts.get(symbol_id)
+        if base_impact:
+            deleted["impact"] = {
+                key: value for key, value in base_impact.items()
+                if key not in {"symbol", "direct_caller_ids"}
+            }
+            deleted["direct_caller_ids"] = base_impact.get("direct_caller_ids", [])
+            impacted_ids = set(base_impact.get("impacted_symbol_ids", []))
+            deleted["caller_nodes"] = [
+                base_nodes[node_id] for node_id in impacted_ids if node_id in base_nodes
+            ]
+            relevant_ids = impacted_ids | {symbol_id}
+            deleted["relationships"] = [
+                edge
+                for edge in base_edges
+                if edge.get("caller") in relevant_ids and edge.get("callee") in relevant_ids
+            ]
+    return result
 
 
 def _build_persisted_analysis(

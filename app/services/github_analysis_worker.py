@@ -16,6 +16,9 @@ from app.models.github import (
     GitHubAnalysisJob,
     GitHubAnalysisStage,
     GitHubAnalysisTask,
+    GitHubDependencyGraphEdge,
+    GitHubDependencyGraphNode,
+    GitHubDependencyImpactMetric,
     Repository,
 )
 from app.services.github_service import GitHubService
@@ -256,6 +259,11 @@ class GitHubAnalysisWorker:
             stage.errors = update_value.errors
             if update_value.result is not None:
                 stage.result = update_value.result
+                if (
+                    update_value.stage_key == "dependency_analysis"
+                    and update_value.status in {"COMPLETED", "PARTIALLY_COMPLETED"}
+                ):
+                    _persist_dependency_snapshot(db, task_id, update_value.result)
             if update_value.metrics:
                 stage.metrics = {**(stage.metrics or {}), **update_value.metrics}
             if update_value.status == "RUNNING" and stage.started_at is None:
@@ -350,6 +358,121 @@ class GitHubAnalysisWorker:
                 if analysis_job is not None:
                     analysis_job.status = "FAILED"
             db.commit()
+
+
+def _persist_dependency_snapshot(
+    db: Session,
+    task_id: str,
+    result: Dict[str, Any],
+) -> None:
+    """Replace the normalized graph snapshot after dependency analysis completes."""
+    for model in (
+        GitHubDependencyGraphEdge,
+        GitHubDependencyGraphNode,
+        GitHubDependencyImpactMetric,
+    ):
+        db.query(model).filter(model.task_id == task_id).delete(synchronize_session=False)
+
+    nodes: dict[tuple[str, str], GitHubDependencyGraphNode] = {}
+    edges: dict[tuple[str, str], GitHubDependencyGraphEdge] = {}
+    impacts: dict[tuple[str, str], GitHubDependencyImpactMetric] = {}
+
+    def add_node(snapshot: str, node: Any, node_type: str) -> None:
+        if not isinstance(node, dict):
+            return
+        node_id = node.get("id")
+        if not isinstance(node_id, str) or not node_id:
+            return
+        nodes[(snapshot, node_id)] = GitHubDependencyGraphNode(
+            task_id=task_id,
+            snapshot=snapshot,
+            node_id=node_id,
+            node_type=str(node.get("type") or node_type),
+            name=str(node.get("name") or node.get("path") or node_id),
+            file_path=node.get("file_path") if isinstance(node.get("file_path"), str) else None,
+            payload=node,
+        )
+
+    def add_edge(snapshot: str, edge: Any, fallback_type: str = "call") -> None:
+        if not isinstance(edge, dict):
+            return
+        source_id = edge.get("caller") or edge.get("source")
+        target_id = edge.get("callee") or edge.get("target")
+        if not isinstance(source_id, str) or not isinstance(target_id, str):
+            return
+        edge_id = edge.get("id")
+        if not isinstance(edge_id, str) or not edge_id:
+            edge_id = f"{fallback_type}:{source_id}->{target_id}"
+        edges[(snapshot, edge_id)] = GitHubDependencyGraphEdge(
+            task_id=task_id,
+            snapshot=snapshot,
+            edge_id=edge_id,
+            source_id=source_id,
+            target_id=target_id,
+            relationship_type=str(
+                edge.get("kind") or edge.get("relationship_type") or fallback_type
+            ),
+            confidence=(
+                edge.get("confidence")
+                if isinstance(edge.get("confidence"), str)
+                else None
+            ),
+            payload=edge,
+        )
+
+    for node in result.get("dependency_nodes", []):
+        add_node("head", node, "symbol")
+    for module in result.get("modules", []):
+        add_node("head", module, "module")
+    for component in result.get("components", []):
+        add_node("head", component, "component")
+    for edge in result.get("dependency_edges", []):
+        add_edge("head", edge)
+    for edge in result.get("module_relationships", []):
+        add_edge("head", edge, "module_dependency")
+    for edge in result.get("component_relationships", []):
+        add_edge("head", edge, "component_dependency")
+    for edge in result.get("containment_relationships", []):
+        add_edge("head", edge, "containment")
+
+    for symbol_id, impact in result.get("impact_by_symbol", {}).items():
+        if isinstance(symbol_id, str) and isinstance(impact, dict):
+            impacts[("head", symbol_id)] = GitHubDependencyImpactMetric(
+                task_id=task_id,
+                snapshot="head",
+                symbol_id=symbol_id,
+                payload=impact,
+            )
+
+    for deleted in result.get("deleted_symbol_impacts", []):
+        if not isinstance(deleted, dict):
+            continue
+        symbol = deleted.get("symbol")
+        node = deleted.get("node")
+        if not isinstance(symbol, dict) or not isinstance(symbol.get("node_id"), str):
+            continue
+        symbol_id = symbol["node_id"]
+        add_node("base", node, "symbol")
+        for caller_node in deleted.get("caller_nodes", []):
+            add_node("base", caller_node, "symbol")
+        for edge in deleted.get("relationships", []):
+            add_edge("base", edge)
+        impact = deleted.get("impact")
+        if isinstance(impact, dict):
+            impacts[("base", symbol_id)] = GitHubDependencyImpactMetric(
+                task_id=task_id,
+                snapshot="base",
+                symbol_id=symbol_id,
+                payload={
+                    "symbol": symbol,
+                    "direct_caller_ids": deleted.get("direct_caller_ids", []),
+                    **impact,
+                },
+            )
+
+    db.add_all(nodes.values())
+    db.add_all(edges.values())
+    db.add_all(impacts.values())
 
 
 def _overall_progress(stage_key: str, stage_progress: int) -> int:

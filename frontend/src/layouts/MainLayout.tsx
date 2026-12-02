@@ -2,14 +2,16 @@ import React, { useState } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
 import {
   ChevronRight,
+  Cpu,
   Github,
   Info,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  Sparkles,
   X,
 } from 'lucide-react';
-import { useBackendHealth } from '../hooks/useSystemStatus';
+import { useBackendHealth, useSystemCapabilities } from '../hooks/useSystemStatus';
 import { BrandMark } from '../components/layout/BrandMark';
 import { ThemeToggle } from '../components/common/ThemeToggle';
 
@@ -42,9 +44,11 @@ export const MainLayout: React.FC<{ children: React.ReactNode }> = ({ children }
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const healthQuery = useBackendHealth();
+  const capabilitiesQuery = useSystemCapabilities();
 
   const routeMeta = getRouteMeta(location.pathname);
   const isBackendOnline = healthQuery.isSuccess && healthQuery.data?.status === 'healthy';
+  const capabilities = capabilitiesQuery.data;
 
   const renderSidebarContent = (isMobile = false) => {
     const collapsed = !isMobile && sidebarCollapsed;
@@ -203,6 +207,25 @@ export const MainLayout: React.FC<{ children: React.ReactNode }> = ({ children }
           </div>
 
           <div className="flex items-center gap-2.5">
+            {isBackendOnline && (
+              <div className="hidden items-center gap-2 md:flex" aria-label="AI capabilities">
+                <CapabilityBadge
+                  label="RAG"
+                  enabled={Boolean(capabilities?.rag_available)}
+                  loading={capabilitiesQuery.isLoading}
+                  icon={<Sparkles className="h-3.5 w-3.5" />}
+                  tone="violet"
+                />
+                <CapabilityBadge
+                  label="LLM"
+                  enabled={Boolean(capabilities?.llm_explanations_available)}
+                  loading={capabilitiesQuery.isLoading}
+                  icon={<Cpu className="h-3.5 w-3.5" />}
+                  tone="cyan"
+                />
+              </div>
+            )}
+
             {/* Backend Status Pill */}
             <div
               className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
@@ -244,6 +267,44 @@ export const MainLayout: React.FC<{ children: React.ReactNode }> = ({ children }
           {children}
         </main>
       </div>
+    </div>
+  );
+};
+
+const CapabilityBadge: React.FC<{
+  label: string;
+  enabled: boolean;
+  loading: boolean;
+  icon: React.ReactNode;
+  tone: 'violet' | 'cyan';
+}> = ({ label, enabled, loading, icon, tone }) => {
+  const toneStyles = tone === 'violet'
+    ? 'border-violet-200/80 from-violet-50 to-indigo-50 text-violet-800 dark:border-violet-900/70 dark:from-violet-950/60 dark:to-indigo-950/40 dark:text-violet-200'
+    : 'border-cyan-200/80 from-cyan-50 to-sky-50 text-cyan-800 dark:border-cyan-900/70 dark:from-cyan-950/60 dark:to-sky-950/40 dark:text-cyan-200';
+  const status = loading ? 'Checking' : enabled ? 'Available' : 'Inactive';
+
+  return (
+    <div
+      className={`inline-flex min-w-[86px] items-center gap-2 rounded-lg border bg-gradient-to-br px-2.5 py-1.5 shadow-sm ${toneStyles}`}
+      title={`${label}: ${status}`}
+      aria-label={`${label}: ${status}`}
+    >
+      <span className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-white/70 shadow-sm dark:bg-slate-950/30">
+        {icon}
+        <span
+          className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-white dark:ring-slate-950 ${
+            loading
+              ? 'animate-pulse bg-amber-400'
+              : enabled
+                ? 'bg-emerald-500'
+                : 'bg-slate-400'
+          }`}
+        />
+      </span>
+      <span className="leading-tight">
+        <span className="block text-[9px] font-extrabold uppercase tracking-[0.12em]">{label}</span>
+        <span className="mt-0.5 block text-[10px] font-semibold opacity-80">{status}</span>
+      </span>
     </div>
   );
 };

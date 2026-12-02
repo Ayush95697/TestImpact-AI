@@ -342,7 +342,7 @@ npm run build
 3. Poll `GET /analysis-jobs/{job_id}` for status, current stage, progress, warnings, errors, metrics, and stage timestamps.
 4. Read saved intermediate and final results from `GET /analysis-jobs/{job_id}/results`. Results are available as each stage completes.
 
-The legacy imported-PR resource remains available at `GET /repositories/{repository_id}/pull-requests/{pr_number}`. The `POST /analyze-pr` response is now asynchronous; frontend polling/display changes are not included yet.
+The legacy imported-PR resource remains available at `GET /repositories/{repository_id}/pull-requests/{pr_number}`. The `POST /analyze-pr` response is asynchronous, and the GitHub-first frontend polls job progress and displays the persisted analysis results.
 
 ---
 

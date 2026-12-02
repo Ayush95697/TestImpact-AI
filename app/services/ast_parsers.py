@@ -150,13 +150,18 @@ class TreeSitterAdapter:
             name_node = node.child_by_field_name("name")
             name = self._node_text(name_node, source)
             if name:
+                symbol_type = (
+                    "interface"
+                    if node.type in {"interface_declaration", "interface"}
+                    else "class"
+                )
                 qualified_name = ".".join((*scopes, name))
                 definition = self._definition_node(node)
                 symbols.append(
                     {
                         "name": name,
-                        "type": "class",
-                        "stable_id": f"class:{qualified_name}",
+                        "type": symbol_type,
+                        "stable_id": f"{symbol_type}:{qualified_name}",
                         "start_line": definition.start_point.row + 1,
                         "end_line": definition.end_point.row + 1,
                         "parameters": [],

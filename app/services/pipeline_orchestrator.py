@@ -1,6 +1,7 @@
 """Unified orchestration for GitHub PR backend analysis."""
 
 import posixpath
+import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -275,15 +276,24 @@ def run_github_pr_pipeline(
     _emit_stage(stage_callback, "repository_indexing", "RUNNING")
     repository_sources: list[ParsedSourceArtifact] = []
     index_warnings: list[str] = []
+    component_manifest: Optional[Dict[str, Any]] = None
     if eligible_count:
+        repository_tree: Optional[tuple[list[Dict[str, Any]], bool]] = None
+
+        def fetch_repository_tree() -> tuple[list[Dict[str, Any]], bool]:
+            nonlocal repository_tree
+            if repository_tree is None:
+                repository_tree = service.fetch_repository_tree(
+                    repository.owner,
+                    repository.name,
+                    imported["head_commit"],
+                )
+            return repository_tree
+
         repository_sources, index_warnings = build_repository_symbol_index(
             processed_files,
             head_commit=imported["head_commit"],
-            fetch_tree=lambda: service.fetch_repository_tree(
-                repository.owner,
-                repository.name,
-                imported["head_commit"],
-            ),
+            fetch_tree=fetch_repository_tree,
             fetch_source=lambda file_path, commit_sha: service.fetch_file_content(
                 repository.owner,
                 repository.name,
@@ -295,6 +305,32 @@ def run_github_pr_pipeline(
                 "repository_indexing",
             ),
         )
+        if repository_tree and any(
+            entry["path"] == "testimpact.json" and entry["type"] == "blob"
+            for entry in repository_tree[0]
+        ):
+            try:
+                manifest_text = service.fetch_file_content(
+                    repository.owner,
+                    repository.name,
+                    "testimpact.json",
+                    imported["head_commit"],
+                )
+                if manifest_text is not None:
+                    manifest_value = json.loads(manifest_text)
+                    if isinstance(manifest_value, dict):
+                        component_manifest = manifest_value
+                    else:
+                        index_warnings.append(
+                            "Component manifest ignored: testimpact.json must contain a JSON object"
+                        )
+                else:
+                    index_warnings.append(
+                        "Component manifest listed in the repository tree but could not be retrieved"
+                    )
+            except (GitHubServiceError, json.JSONDecodeError) as exc:
+                detail = exc.detail if isinstance(exc, GitHubServiceError) else str(exc)
+                index_warnings.append(f"Component manifest could not be loaded: {detail}")
     _emit_stage(
         stage_callback,
         "repository_indexing",
@@ -328,7 +364,106 @@ def run_github_pr_pipeline(
             repository_sources=repository_sources,
             index_warnings=index_warnings,
             head_commit=imported["head_commit"],
+            component_manifest=component_manifest,
         )
+        deleted_symbols = [
+            {
+                **symbol,
+                "file_path": ast_file["file_path"],
+                "node_id": f"{ast_file['file_path']}::{symbol['stable_id']}",
+            }
+            for ast_file in ast_files
+            for symbol in ast_file.get("symbols", [])
+            if symbol.get("change_type") == "deleted"
+        ]
+        if deleted_symbols and imported["base_commit"]:
+            base_parsed_sources = [
+                ParsedSourceArtifact(
+                    file_path=artifact.file_path,
+                    language=artifact.language,
+                    commit_sha=imported["base_commit"],
+                    parsed_source=artifact.base_parsed_source,
+                    parse_status=(
+                        "success" if artifact.base_parsed_source is not None else "source_missing"
+                    ),
+                    error=artifact.error,
+                )
+                for artifact in parsed_sources
+                if artifact.base_parsed_source is not None
+            ]
+            base_repository_sources, base_index_warnings = build_repository_symbol_index(
+                processed_files,
+                head_commit=imported["base_commit"],
+                fetch_tree=lambda: service.fetch_repository_tree(
+                    repository.owner,
+                    repository.name,
+                    imported["base_commit"],
+                ),
+                fetch_source=lambda file_path, commit_sha: service.fetch_file_content(
+                    repository.owner,
+                    repository.name,
+                    file_path,
+                    commit_sha,
+                ),
+            )
+            base_result = analyze_dependencies(
+                processed_files,
+                ast_files,
+                parsed_sources=base_parsed_sources,
+                repository_sources=base_repository_sources,
+                index_warnings=base_index_warnings,
+                head_commit=imported["base_commit"],
+                component_manifest=component_manifest,
+                include_deleted_files=True,
+            )
+            base_nodes = {
+                node["id"]: node for node in base_result["dependency_nodes"]
+            }
+            deleted_impacts = []
+            for symbol in deleted_symbols:
+                node_id = symbol["node_id"]
+                impact = base_result["impact_by_symbol"].get(node_id)
+                if impact is None:
+                    deleted_impacts.append(
+                        {
+                            "symbol": symbol,
+                            "node": base_nodes.get(node_id),
+                            "impact": None,
+                            "direct_caller_ids": [],
+                            "caller_nodes": [],
+                            "relationships": [],
+                        }
+                    )
+                    continue
+                relevant_ids = set(impact["impacted_symbol_ids"]) | {node_id}
+                deleted_impacts.append(
+                    {
+                        "symbol": symbol,
+                        "node": base_nodes.get(node_id),
+                        "impact": impact,
+                        "direct_caller_ids": base_result["direct_callers"].get(node_id, []),
+                        "caller_nodes": [
+                            base_nodes[caller_id]
+                            for caller_id in impact["impacted_symbol_ids"]
+                            if caller_id in base_nodes
+                        ],
+                        "relationships": [
+                            edge
+                            for edge in base_result["dependency_edges"]
+                            if edge["caller"] in relevant_ids and edge["callee"] in relevant_ids
+                        ],
+                    }
+                )
+            dependency_result["deleted_symbol_impacts"] = deleted_impacts
+            dependency_result["warnings"] = list(dict.fromkeys([
+                *dependency_result["warnings"],
+                *base_result["warnings"],
+            ]))
+            dependency_result["status"] = (
+                "PARTIALLY_COMPLETED"
+                if dependency_result["warnings"] or dependency_result["unresolved_relationships"]
+                else "COMPLETED"
+            )
         dependency_stage_result = dependency_result
     else:
         dependency_result = {
@@ -340,8 +475,25 @@ def run_github_pr_pipeline(
             "direct_callers": {},
             "direct_callees": {},
             "transitive_relationships": {},
+            "transitive_callers": {},
             "dependency_paths": [],
             "unresolved_relationships": [],
+            "impact_by_symbol": {},
+            "modules": [],
+            "module_relationships": [],
+            "components": [],
+            "component_relationships": [],
+            "containment_relationships": [],
+            "graph_metrics": {
+                "node_count": 0,
+                "edge_count": 0,
+                "resolved_relationship_count": 0,
+                "ambiguous_relationship_count": 0,
+                "unresolved_relationship_count": 0,
+                "module_count": 0,
+                "component_count": 0,
+            },
+            "deleted_symbol_impacts": [],
             "warnings": ["No AST-eligible files were found"],
             "limitations": [
                 "Dynamic dispatch, reflection, runtime behavior, and unresolved references are not inferred."

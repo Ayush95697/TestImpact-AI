@@ -936,7 +936,21 @@ const AnalysisResultPanel: React.FC<{
                         <code>{item.file_path}:{item.start_line}</code>
                         <span className="mx-1">→</span>
                         <code>{item.target}</code>
+                        <span className="ml-2 font-semibold">{item.confidence ?? 'UNRESOLVED'}</span>
                         <span className="ml-2 text-amber-800/80 dark:text-amber-200/80">({item.reason})</span>
+                        {(item.candidate_ids ?? []).length > 0 && (
+                          <span className="mt-1 block break-all text-amber-800/80 dark:text-amber-200/80">
+                            Candidates: {(item.candidate_ids ?? []).map((id) => {
+                              const node = dependency.dependency_nodes.find((candidate) => candidate.id === id);
+                              return node ? `${node.name} (${node.file_path})` : id;
+                            }).join(', ')}
+                          </span>
+                        )}
+                        {(item.resolution_attempts ?? []).length > 0 && (
+                          <span className="mt-1 block text-amber-800/80 dark:text-amber-200/80">
+                            Tried: {(item.resolution_attempts ?? []).join(' → ')}
+                          </span>
+                        )}
                       </li>
                     ))}
                   </ul>

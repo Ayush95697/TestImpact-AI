@@ -1,6 +1,7 @@
 """Build a conservative dependency graph from parsed source symbols and calls."""
 
 from collections import defaultdict, deque
+from fnmatch import fnmatchcase
 from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, Iterable, Optional
 
@@ -222,6 +223,8 @@ def analyze_dependencies(
     repository_sources: Iterable[ParsedSourceArtifact] = (),
     index_warnings: Iterable[str] = (),
     head_commit: Optional[str],
+    component_manifest: Optional[Dict[str, Any]] = None,
+    include_deleted_files: bool = False,
 ) -> Dict[str, Any]:
     """Create a dependency result from parser artifacts produced by AST analysis."""
     processed = list(processed_files)
@@ -238,6 +241,21 @@ def analyze_dependencies(
     imports_by_file: Dict[str, list[str]] = {}
     call_evidence: list[Dict[str, Any]] = []
     warnings: list[str] = list(index_warnings)
+    if component_manifest is not None and not isinstance(component_manifest.get("components"), list):
+        warnings.append("Component manifest ignored: 'components' must be a list")
+    elif component_manifest is not None:
+        for index, component in enumerate(component_manifest["components"]):
+            if (
+                not isinstance(component, dict)
+                or not isinstance(component.get("id"), str)
+                or not isinstance(component.get("name"), str)
+                or not isinstance(component.get("paths"), list)
+                or not component["paths"]
+                or any(not isinstance(path, str) or not path for path in component["paths"])
+            ):
+                warnings.append(
+                    f"Component manifest entry {index} ignored: expected id, name, and non-empty string paths"
+                )
     index_inputs: list[tuple[str, Optional[str], ParsedSourceArtifact]] = []
 
     for file_info in processed:
@@ -245,7 +263,7 @@ def analyze_dependencies(
         if not file_info.get("is_ast_eligible") or file_info.get("is_excluded"):
             continue
         change_type = str(file_info.get("change_type", "")).lower()
-        if change_type in {"deleted", "removed"} or not head_commit:
+        if (change_type in {"deleted", "removed"} and not include_deleted_files) or not head_commit:
             continue
 
         artifact = parsed_by_path.get(file_path)
@@ -288,6 +306,8 @@ def analyze_dependencies(
         ]
         for symbol in parsed.symbols:
             node_id = f"{file_path}::{symbol['stable_id']}"
+            module_path = _module_path(file_path)
+            component = _component_for_path(file_path, component_manifest, warnings)
             node = {
                 "id": node_id,
                 "file_path": file_path,
@@ -298,6 +318,10 @@ def analyze_dependencies(
                 "end_line": symbol["end_line"],
                 "parameters": list(symbol["parameters"]),
                 "language": language,
+                "module_id": f"module:{module_path}",
+                "module_path": module_path,
+                "component_id": component["id"] if component else None,
+                "component_name": component["name"] if component else None,
             }
             nodes.append(node)
             symbol_lookup[(file_path, symbol["stable_id"])] = node
@@ -312,6 +336,7 @@ def analyze_dependencies(
                     "target": call["target"],
                     "start_line": call["start_line"],
                     "statement": call["statement"],
+                    "imports": imports_by_file[file_path],
                 }
             )
 
@@ -332,11 +357,13 @@ def analyze_dependencies(
                     "statement": call["statement"],
                     "start_line": call["start_line"],
                     "candidate_ids": [],
+                    "resolution_attempts": ["caller_symbol_id", "caller_name_in_file"],
+                    "confidence": "UNRESOLVED",
                 }
             )
             continue
 
-        callee_id, candidate_ids = _resolve_callee(
+        callee_id, candidate_ids, resolution_method = _resolve_callee(
             call,
             nodes_by_id,
             name_lookup,
@@ -352,6 +379,12 @@ def analyze_dependencies(
                     "statement": call["statement"],
                     "start_line": call["start_line"],
                     "candidate_ids": candidate_ids,
+                    "resolution_attempts": [
+                        "same_file_exact_name",
+                        "import_module_match",
+                        "unique_global_name",
+                    ],
+                    "confidence": "AMBIGUOUS" if candidate_ids else "UNRESOLVED",
                 }
             )
             continue
@@ -362,13 +395,27 @@ def analyze_dependencies(
         seen_edges.add(key)
         edges.append(
             {
+                "id": f"{caller_node_id}->{callee_id}@{call['file_path']}:{call['start_line']}",
                 "caller": caller_node_id,
                 "callee": callee_id,
                 "kind": "call",
+                "confidence": {
+                    "same_file_exact_name": "HIGH",
+                    "import_module_match": "MEDIUM",
+                    "unique_global_name": "LOW",
+                }[resolution_method],
+                "resolution_method": resolution_method,
                 "evidence": {
+                    "source_symbol": caller_node_id,
+                    "target_symbol": callee_id,
                     "file_path": call["file_path"],
+                    "target_file_path": nodes_by_id[callee_id]["file_path"],
                     "start_line": call["start_line"],
                     "statement": call["statement"],
+                    "import_statement": _matching_import_statement(
+                        call["imports"],
+                        nodes_by_id[callee_id]["file_path"],
+                    ),
                 },
             }
         )
@@ -376,6 +423,7 @@ def analyze_dependencies(
     direct_callers: Dict[str, list[str]] = {node["id"]: [] for node in nodes}
     direct_callees: Dict[str, list[str]] = {node["id"]: [] for node in nodes}
     outgoing: Dict[str, list[str]] = defaultdict(list)
+    incoming: Dict[str, list[str]] = defaultdict(list)
     for edge in edges:
         caller = edge["caller"]
         callee = edge["callee"]
@@ -384,6 +432,7 @@ def analyze_dependencies(
         if caller not in direct_callers[callee]:
             direct_callers[callee].append(caller)
         outgoing[caller].append(callee)
+        incoming[callee].append(caller)
 
     changed_symbols = []
     for ast_file in ast_results:
@@ -403,11 +452,51 @@ def analyze_dependencies(
                 )
 
     transitive: Dict[str, list[str]] = {}
+    transitive_callers: Dict[str, list[str]] = {}
     paths: list[Dict[str, Any]] = []
+    impact_by_symbol: Dict[str, Dict[str, Any]] = {}
+    node_by_id = {node["id"]: node for node in nodes}
     for changed in changed_symbols:
         start = changed["node_id"]
         reachable = _reachable(start, outgoing)
         transitive[start] = sorted(reachable)
+        impacted = _reachable(start, incoming)
+        transitive_callers[start] = sorted(impacted)
+        impacted_nodes = [node_by_id[node_id] for node_id in impacted if node_id in node_by_id]
+        impacted_files = sorted({node["file_path"] for node in impacted_nodes})
+        impacted_classes = _impacted_class_ids(impacted_nodes, node_by_id)
+        impacted_module_ids = sorted({node["module_id"] for node in impacted_nodes})
+        impacted_component_ids = sorted({
+            node["component_id"]
+            for node in impacted_nodes
+            if node["component_id"] is not None
+        })
+        impact_depths = _depths(start, incoming)
+        breadth_by_depth: Dict[str, int] = {}
+        for node_id in impacted:
+            depth = impact_depths.get(node_id)
+            if depth is not None:
+                depth_key = str(depth)
+                breadth_by_depth[depth_key] = breadth_by_depth.get(depth_key, 0) + 1
+        impact_by_symbol[start] = {
+            "direct_caller_count": len(direct_callers.get(start, [])),
+            "direct_callee_count": len(direct_callees.get(start, [])),
+            "impacted_symbol_ids": sorted(impacted),
+            "impacted_symbol_count": len(impacted),
+            "impacted_files": impacted_files,
+            "impacted_file_count": len(impacted_files),
+            "impacted_class_ids": impacted_classes,
+            "impacted_class_count": len(impacted_classes),
+            "impacted_module_ids": impacted_module_ids,
+            "impacted_module_count": len(impacted_module_ids),
+            "impacted_component_ids": impacted_component_ids,
+            "impacted_component_count": len(impacted_component_ids),
+            "impact_depth": max(impact_depths.values(), default=0),
+            "depth_by_symbol": impact_depths,
+            "breadth_by_depth": breadth_by_depth,
+            "forward_dependency_count": len(reachable),
+            "impact_radius": len(impacted),
+        }
         for target in sorted(reachable):
             dependency_path = _find_path(start, target, outgoing)
             if dependency_path:
@@ -435,6 +524,69 @@ def analyze_dependencies(
     else:
         status = "COMPLETED"
 
+    modules_by_id: Dict[str, Dict[str, Any]] = {}
+    components_by_id: Dict[str, Dict[str, Any]] = {}
+    containment_relationships: list[Dict[str, str]] = []
+    seen_containment: set[tuple[str, str]] = set()
+    for node in nodes:
+        module = modules_by_id.setdefault(
+            node["module_id"],
+            {
+                "id": node["module_id"],
+                "path": node["module_path"],
+                "name": PurePosixPath(node["module_path"]).name
+                if node["module_path"] != "."
+                else "root",
+                "symbol_ids": [],
+            },
+        )
+        module["symbol_ids"].append(node["id"])
+        if node["component_id"] is not None:
+            component = components_by_id.setdefault(
+                node["component_id"],
+                {"id": node["component_id"], "name": node["component_name"], "symbol_ids": []},
+            )
+            component["symbol_ids"].append(node["id"])
+            key = (node["component_id"], node["module_id"])
+            if key not in seen_containment:
+                seen_containment.add(key)
+                containment_relationships.append(
+                    {
+                        "source": node["component_id"],
+                        "source_type": "component",
+                        "target": node["module_id"],
+                        "target_type": "module",
+                        "relationship_type": "CONTAINS",
+                    }
+                )
+
+        stable_name = node["stable_id"].split(":", 1)[-1]
+        owner = stable_name.rsplit(".", 1)[0] if "." in stable_name else None
+        parent_class_id = None
+        if node["type"] == "method" and owner:
+            for class_type in ("class", "interface"):
+                candidate_id = f"{node['file_path']}::{class_type}:{owner}"
+                if candidate_id in nodes_by_id:
+                    parent_class_id = candidate_id
+                    break
+        parent_id = parent_class_id or node["module_id"]
+        parent_type = nodes_by_id[parent_id]["type"] if parent_class_id else "module"
+        relation_key = (parent_id, node["id"])
+        if relation_key not in seen_containment:
+            seen_containment.add(relation_key)
+            containment_relationships.append(
+                {
+                    "source": parent_id,
+                    "source_type": parent_type,
+                    "target": node["id"],
+                    "target_type": node["type"],
+                    "relationship_type": "CONTAINS",
+                }
+            )
+
+    module_relationships = _aggregate_relationships(edges, nodes_by_id, "module_id")
+    component_relationships = _aggregate_relationships(edges, nodes_by_id, "component_id")
+
     return {
         "status": status,
         "changed_symbols": changed_symbols,
@@ -444,8 +596,28 @@ def analyze_dependencies(
         "direct_callers": direct_callers,
         "direct_callees": direct_callees,
         "transitive_relationships": transitive,
+        "transitive_callers": transitive_callers,
         "dependency_paths": paths,
         "unresolved_relationships": unresolved,
+        "impact_by_symbol": impact_by_symbol,
+        "modules": list(modules_by_id.values()),
+        "module_relationships": module_relationships,
+        "components": list(components_by_id.values()),
+        "component_relationships": component_relationships,
+        "containment_relationships": containment_relationships,
+        "graph_metrics": {
+            "node_count": len(nodes),
+            "edge_count": len(edges),
+            "resolved_relationship_count": len(edges),
+            "ambiguous_relationship_count": sum(
+                item["confidence"] == "AMBIGUOUS" for item in unresolved
+            ),
+            "unresolved_relationship_count": sum(
+                item["confidence"] == "UNRESOLVED" for item in unresolved
+            ),
+            "module_count": len(modules_by_id),
+            "component_count": len(components_by_id),
+        },
         "warnings": warnings,
         "limitations": [
             "Dynamic dispatch, reflection, runtime behavior, and unresolved references are not inferred."
@@ -481,14 +653,14 @@ def _resolve_callee(
     nodes_by_id: Dict[str, Dict[str, Any]],
     name_lookup: Dict[str, list[str]],
     imports_by_file: Dict[str, list[str]],
-) -> tuple[Optional[str], list[str]]:
+) -> tuple[Optional[str], list[str], Optional[str]]:
     target = call["target"].strip()
     target = target.split("::")[-1].strip()
     target = target.rsplit(".", 1)[-1].strip()
     if target.endswith(")"):
         target = target[:-1].strip()
     if not target:
-        return None, []
+        return None, [], None
 
     same_file = [
         node_id
@@ -496,9 +668,9 @@ def _resolve_callee(
         if nodes_by_id[node_id]["file_path"] == call["file_path"]
     ]
     if len(same_file) == 1:
-        return same_file[0], []
+        return same_file[0], [], "same_file_exact_name"
     if len(same_file) > 1:
-        return None, same_file
+        return None, same_file, None
 
     imported_modules = imports_by_file.get(call["file_path"], [])
     candidate_ids: list[str] = []
@@ -516,20 +688,123 @@ def _resolve_callee(
         ):
             candidate_ids.append(node_id)
     if len(candidate_ids) == 1:
-        return candidate_ids[0], []
+        return candidate_ids[0], [], "import_module_match"
     if len(candidate_ids) > 1:
-        return None, candidate_ids
+        return None, candidate_ids, None
 
     global_candidates = name_lookup.get(target, [])
     if len(global_candidates) == 1:
-        return global_candidates[0], []
+        return global_candidates[0], [], "unique_global_name"
     if len(global_candidates) > 1:
-        return None, global_candidates
-    return None, []
+        return None, global_candidates, None
+    return None, [], None
+
+
+def _module_path(file_path: str) -> str:
+    parent = PurePosixPath(file_path).parent.as_posix()
+    return parent if parent != "." else "."
+
+
+def _component_for_path(
+    file_path: str,
+    manifest: Optional[Dict[str, Any]],
+    warnings: Optional[list[str]] = None,
+) -> Optional[Dict[str, str]]:
+    if manifest is None or not isinstance(manifest.get("components"), list):
+        return None
+
+    matches: list[tuple[int, Dict[str, str]]] = []
+    for component in manifest["components"]:
+        if not isinstance(component, dict):
+            continue
+        component_id = component.get("id")
+        name = component.get("name")
+        paths = component.get("paths")
+        if not isinstance(component_id, str) or not isinstance(name, str) or not isinstance(paths, list):
+            continue
+        for pattern in paths:
+            if isinstance(pattern, str) and fnmatchcase(file_path, pattern):
+                matches.append((len(pattern.replace("*", "")), {"id": component_id, "name": name}))
+
+    if not matches:
+        return None
+    max_specificity = max(specificity for specificity, _component in matches)
+    winners = {
+        (component["id"], component["name"])
+        for specificity, component in matches
+        if specificity == max_specificity
+    }
+    if len(winners) != 1:
+        warning = f"Component assignment is ambiguous for {file_path}; no component was assigned"
+        if warnings is not None and warning not in warnings:
+            warnings.append(warning)
+        return None
+    component_id, name = next(iter(winners))
+    return {"id": component_id, "name": name}
+
+
+def _matching_import_statement(imports: list[str], target_file_path: str) -> Optional[str]:
+    module_hint = PurePosixPath(target_file_path).stem.replace("-", "_")
+    return next(
+        (
+            statement
+            for statement in imports
+            if statement == module_hint
+            or statement.endswith("." + module_hint)
+            or statement.endswith("/" + module_hint)
+            or statement.endswith(module_hint)
+        ),
+        None,
+    )
+
+
+def _impacted_class_ids(
+    impacted_nodes: list[Dict[str, Any]],
+    nodes_by_id: Dict[str, Dict[str, Any]],
+) -> list[str]:
+    class_ids = {
+        node["id"]
+        for node in impacted_nodes
+        if node["type"] in {"class", "interface"}
+    }
+    for node in impacted_nodes:
+        if node["type"] != "method":
+            continue
+        stable_id = node["stable_id"].split(":", 1)[-1]
+        owner = stable_id.rsplit(".", 1)[0] if "." in stable_id else None
+        if owner:
+            for class_type in ("class", "interface"):
+                candidate = f"{node['file_path']}::{class_type}:{owner}"
+                if candidate in nodes_by_id:
+                    class_ids.add(candidate)
+    return sorted(class_ids)
+
+
+def _aggregate_relationships(
+    edges: list[Dict[str, Any]],
+    nodes_by_id: Dict[str, Dict[str, Any]],
+    dimension: str,
+) -> list[Dict[str, Any]]:
+    relationships: Dict[tuple[str, str], list[str]] = defaultdict(list)
+    for edge in edges:
+        source = nodes_by_id[edge["caller"]].get(dimension)
+        target = nodes_by_id[edge["callee"]].get(dimension)
+        if source and target and source != target:
+            relationships[(source, target)].append(edge["id"])
+    return [
+        {
+            "source": source,
+            "target": target,
+            "relationship_type": "DEPENDS_ON",
+            "edge_count": len(edge_ids),
+            "evidence_edge_ids": edge_ids,
+        }
+        for (source, target), edge_ids in sorted(relationships.items())
+    ]
 
 
 def _reachable(start: str, outgoing: Dict[str, list[str]]) -> set[str]:
-    visited: set[str] = set()
+    visited: set[str] = {start}
     queue = deque([start])
     while queue:
         node_id = queue.popleft()
@@ -537,7 +812,19 @@ def _reachable(start: str, outgoing: Dict[str, list[str]]) -> set[str]:
             if callee not in visited:
                 visited.add(callee)
                 queue.append(callee)
-    return visited
+    return visited - {start}
+
+
+def _depths(start: str, adjacency: Dict[str, list[str]]) -> Dict[str, int]:
+    depths = {start: 0}
+    queue = deque([start])
+    while queue:
+        node_id = queue.popleft()
+        for neighbor in adjacency.get(node_id, []):
+            if neighbor not in depths:
+                depths[neighbor] = depths[node_id] + 1
+                queue.append(neighbor)
+    return depths
 
 
 def _find_path(start: str, target: str, outgoing: Dict[str, list[str]]) -> Optional[list[str]]:

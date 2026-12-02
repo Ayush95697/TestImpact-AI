@@ -39,7 +39,7 @@ The execution order and existing analysis functions are retained. The change is 
 - Each stage update uses a separate short-lived database session and commits its status, progress, result, warnings, errors, and metrics.
 - The pipeline commits the request's initial DB transaction before making GitHub calls. It commits imported PR records before classification/AST work and commits analysis-job status changes before each later stage.
 - No database transaction is intentionally held open during GitHub requests, source fetching, Tree-sitter parsing, repository indexing, or dependency resolution.
-- The existing SQLite database creates the two new tables through the project's `Base.metadata.create_all()` startup behavior. No existing table columns are changed, and no Alembic migration is required by this implementation.
+- Startup `Base.metadata.create_all()` creates new tables without altering existing table columns. The dependency graph is normalized into `github_dependency_graph_nodes`, `github_dependency_graph_edges`, and `github_dependency_impact_metrics`; the full per-stage JSON is retained for compatibility and intermediate-stage retrieval. No Alembic migration is required for these additive tables.
 - SQLite remains appropriate for local development, but its single-writer behavior still limits throughput under concurrent API/worker writes. The claim/lease design avoids duplicate claims; it does not make SQLite a high-concurrency production queue.
 
 ## API contract
@@ -88,6 +88,30 @@ Stages, in order: `pr_import`, `file_classification`, `ast_analysis`, `repositor
 
 `GET /analysis-jobs/{job_id}/results` returns stage result payloads as they become available and a composed `analysis` response once import, classification, and AST output exist. The response includes dependency graph data, unresolved relationships, warnings, and errors. The existing imported PR endpoint remains available at `GET /repositories/{repository_id}/pull-requests/{pr_number}` for persisted PR metadata, diff, changed files, and commits.
 
+The dependency endpoints read the normalized graph and impact rows when available, while retaining a fallback to stage JSON for jobs created before graph normalization:
+
+- `GET /analysis-jobs/{job_id}/dependencies` retrieves graph nodes, call edges, module/component relationships, containment, and impact summaries.
+- `GET /analysis-jobs/{job_id}/dependencies/impact` and `/metrics` retrieve per-symbol impact metrics.
+- `GET /analysis-jobs/{job_id}/dependencies/traverse` performs bounded caller/callee traversal.
+- `/evidence`, `/modules`, `/components`, and `/ambiguities` expose evidence, grouping, and unresolved-resolution details.
+- Deleted-symbol caller context is stored against the `base` snapshot; current PR-head graph data is stored against `head`.
+
+The normalized tables index nodes by task/snapshot and file path, edges by task/snapshot/source or target, and impact metrics by task/snapshot. Each completed dependency stage replaces that task's graph snapshot in the same short stage-persistence transaction. Node and edge payload JSON retains the detailed analysis fields, while indexed identity/type/end-point columns support selective queries.
+
+### Component manifest
+
+An optional root-level `testimpact.json` can define components using a `components` array. Each entry has a stable `id`, display `name`, and `paths` list of repository-relative glob patterns, for example:
+
+```json
+{
+  "components": [
+    { "id": "payments", "name": "Payments", "paths": ["src/payments/**"] }
+  ]
+}
+```
+
+Symbols whose file paths match a component pattern are associated with that component. Modules are currently derived from each source file's immediate parent directory. These are static source relationships; they do not imply runtime dependency or deployment boundaries.
+
 ## Failure and partial completion
 
 - An exception during PR import marks the import stage and task `FAILED`; the message is persisted for status/result retrieval.
@@ -99,7 +123,7 @@ Stages, in order: `pr_import`, `file_classification`, `ast_analysis`, `repositor
 
 ### Models and schemas
 
-- `app/models/github.py`: durable analysis task and stage tables, relationships, lease/progress/result fields.
+- `app/models/github.py`: durable analysis task and stage tables plus normalized dependency nodes, edges, and impact metrics.
 - `app/models/__init__.py`, `app/main.py`: register new models in SQLAlchemy metadata.
 - `app/schemas/github.py`: accepted, status, stage, and results API response schemas.
 
@@ -117,9 +141,9 @@ Stages, in order: `pr_import`, `file_classification`, `ast_analysis`, `repositor
 - `README.md`: documents worker startup and job APIs.
 - `analyze-pr-api-workload.md`: retained as the historical pre-refactor baseline.
 
-## Frontend compatibility
+## Frontend behavior
 
-The frontend was intentionally left unchanged. Its current Analyze PR flow expects the old synchronous response, so it must later poll the returned `status_url` and retrieve `results_url` before presenting completed analysis. Backend Swagger documents the new contract immediately; until the frontend is updated, the UI should not be expected to render the full analysis result from the POST response.
+The GitHub-first frontend polls job status and stage progress, then retrieves persisted results. It presents dependency graph, impact, module/component, confidence, evidence, and deleted-symbol context. The API remains usable independently through Swagger and the job/result endpoints.
 
 ## Operational notes
 

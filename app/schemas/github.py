@@ -89,7 +89,7 @@ class ProcessedFileResponse(BaseModel):
 
 class ASTSymbolResponse(BaseModel):
     name: str
-    type: Literal["function", "class", "method"]
+    type: Literal["function", "class", "interface", "method"]
     stable_id: str
     change_type: Literal["added", "modified", "deleted"]
     start_line: int
@@ -126,24 +126,35 @@ class DependencyNodeResponse(BaseModel):
     id: str
     file_path: str
     name: str
-    type: Literal["function", "class", "method"]
+    type: Literal["function", "class", "interface", "method"]
     stable_id: str
     start_line: int
     end_line: int
     parameters: list[str] = Field(default_factory=list)
     language: str
+    module_id: Optional[str] = None
+    module_path: Optional[str] = None
+    component_id: Optional[str] = None
+    component_name: Optional[str] = None
 
 
 class DependencyEvidenceResponse(BaseModel):
     file_path: str
+    target_file_path: Optional[str] = None
+    source_symbol: Optional[str] = None
+    target_symbol: Optional[str] = None
     start_line: int
     statement: str
+    import_statement: Optional[str] = None
 
 
 class DependencyEdgeResponse(BaseModel):
+    id: str = ""
     caller: str
     callee: str
     kind: Literal["call"]
+    confidence: Literal["HIGH", "MEDIUM", "LOW"] = "LOW"
+    resolution_method: str = "legacy_unclassified"
     evidence: DependencyEvidenceResponse
 
 
@@ -155,6 +166,8 @@ class UnresolvedRelationshipResponse(BaseModel):
     statement: str
     start_line: int
     candidate_ids: list[str] = Field(default_factory=list)
+    resolution_attempts: list[str] = Field(default_factory=list)
+    confidence: Literal["AMBIGUOUS", "UNRESOLVED"] = "UNRESOLVED"
     model_config = ConfigDict(populate_by_name=True)
 
 
@@ -167,7 +180,7 @@ class DependencyPathResponse(BaseModel):
 class DependencyChangedSymbolResponse(BaseModel):
     file_path: str
     name: str
-    type: Literal["function", "class", "method"]
+    type: Literal["function", "class", "interface", "method"]
     stable_id: str
     change_type: Literal["added", "modified", "deleted"]
     node_id: str
@@ -182,8 +195,17 @@ class DependencyAnalysisResponse(BaseModel):
     direct_callers: dict[str, list[str]] = Field(default_factory=dict)
     direct_callees: dict[str, list[str]] = Field(default_factory=dict)
     transitive_relationships: dict[str, list[str]] = Field(default_factory=dict)
+    transitive_callers: dict[str, list[str]] = Field(default_factory=dict)
     dependency_paths: list[DependencyPathResponse] = Field(default_factory=list)
     unresolved_relationships: list[UnresolvedRelationshipResponse] = Field(default_factory=list)
+    impact_by_symbol: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    modules: list[dict[str, Any]] = Field(default_factory=list)
+    module_relationships: list[dict[str, Any]] = Field(default_factory=list)
+    components: list[dict[str, Any]] = Field(default_factory=list)
+    component_relationships: list[dict[str, Any]] = Field(default_factory=list)
+    containment_relationships: list[dict[str, Any]] = Field(default_factory=list)
+    graph_metrics: dict[str, Any] = Field(default_factory=dict)
+    deleted_symbol_impacts: list[dict[str, Any]] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
 

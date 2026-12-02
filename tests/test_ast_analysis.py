@@ -15,12 +15,16 @@ from app.models.github import (
     FileChange,
     GitHubAnalysisTask,
     GitHubCommit,
+    GitHubDependencyGraphEdge,
+    GitHubDependencyGraphNode,
+    GitHubDependencyImpactMetric,
     PullRequest,
     Repository,
 )
 from app.routers.github import register_repository
 from app.schemas.github import RepositoryCreate
 from app.services.ast_analysis import (
+    ParsedSourceArtifact,
     analyze_processed_files,
     analyze_processed_files_with_artifacts,
 )
@@ -550,6 +554,60 @@ class TestASTAnalysis(unittest.TestCase):
         self.assertEqual(fetch_calls, [("src/api.py", "head")])
         self.assertIn(service_id, result["direct_callees"][caller_id])
         self.assertIn(caller_id, result["direct_callers"][service_id])
+        self.assertIn(caller_id, result["transitive_callers"][service_id])
+        self.assertEqual(
+            result["impact_by_symbol"][service_id]["impacted_files"],
+            ["src/api.py"],
+        )
+
+    def test_dependency_result_includes_evidence_confidence_modules_and_components(self):
+        changed_file = process_changed_file(
+            {"filename": "src/auth/auth_service.py", "status": "modified"}
+        )
+        auth_source = (
+            "from users.user_service import find_user\n"
+            "def authenticate(user_id):\n"
+            "    return find_user(user_id)\n"
+        )
+        user_source = "def find_user(user_id):\n    return user_id\n"
+        ast_files, changed_artifacts = analyze_processed_files_with_artifacts(
+            [changed_file],
+            base_commit="base",
+            head_commit="head",
+            fetch_source=lambda _path, sha: (
+                auth_source if sha == "head" else "def authenticate(user_id): return user_id\n"
+            ),
+        )
+        repository_artifact = ParsedSourceArtifact(
+            file_path="src/users/user_service.py",
+            language="Python",
+            commit_sha="head",
+            parsed_source=parse_source("Python", user_source, ".py"),
+            parse_status="success",
+        )
+        result = analyze_dependencies(
+            [changed_file],
+            ast_files,
+            parsed_sources=changed_artifacts,
+            repository_sources=[repository_artifact],
+            head_commit="head",
+            component_manifest={
+                "components": [
+                    {"id": "auth", "name": "Authentication", "paths": ["src/auth/**"]},
+                    {"id": "users", "name": "Users", "paths": ["src/users/**"]},
+                ]
+            },
+        )
+
+        edge = result["dependency_edges"][0]
+        self.assertEqual(edge["confidence"], "MEDIUM")
+        self.assertEqual(edge["resolution_method"], "import_module_match")
+        self.assertEqual(edge["evidence"]["target_file_path"], "src/users/user_service.py")
+        self.assertEqual(edge["evidence"]["import_statement"], "users.user_service")
+        self.assertEqual(result["module_relationships"][0]["source"], "module:src/auth")
+        self.assertEqual(result["module_relationships"][0]["target"], "module:src/users")
+        self.assertEqual(result["component_relationships"][0]["source"], "auth")
+        self.assertEqual(result["component_relationships"][0]["target"], "users")
 
     def test_repository_index_excludes_tests_docs_generated_and_configuration(self):
         changed_file = process_changed_file(
@@ -1042,6 +1100,163 @@ class TestASTAnalysis(unittest.TestCase):
         )
         self.assertTrue(
             results_response.json()["stages"]["repository_indexing"]["files"]
+        )
+
+        symbol_id = dependency_result["changed_symbols"][0]["node_id"]
+        graph_response = self.client.get(f"/analysis-jobs/{accepted['job_id']}/dependencies")
+        self.assertEqual(graph_response.status_code, 200, graph_response.text)
+        self.assertTrue(graph_response.json()["dependency_nodes"])
+        persisted_nodes = self.db.query(GitHubDependencyGraphNode).filter(
+            GitHubDependencyGraphNode.task_id == accepted["job_id"]
+        ).count()
+        persisted_edges = self.db.query(GitHubDependencyGraphEdge).filter(
+            GitHubDependencyGraphEdge.task_id == accepted["job_id"]
+        ).count()
+        persisted_impacts = self.db.query(GitHubDependencyImpactMetric).filter(
+            GitHubDependencyImpactMetric.task_id == accepted["job_id"]
+        ).count()
+        self.assertGreater(persisted_nodes, 0)
+        self.assertGreater(persisted_edges, 0)
+        self.assertGreater(persisted_impacts, 0)
+        impact_response = self.client.get(
+            f"/analysis-jobs/{accepted['job_id']}/dependencies/impact",
+            params={"symbol_id": symbol_id},
+        )
+        self.assertEqual(impact_response.status_code, 200, impact_response.text)
+        traversal_response = self.client.get(
+            f"/analysis-jobs/{accepted['job_id']}/dependencies/traverse",
+            params={"symbol_id": symbol_id, "direction": "callees", "max_depth": 3},
+        )
+        self.assertEqual(traversal_response.status_code, 200, traversal_response.text)
+        self.assertLessEqual(
+            max(traversal_response.json()["depth_by_symbol"].values()),
+            3,
+        )
+        ambiguity_response = self.client.get(
+            f"/analysis-jobs/{accepted['job_id']}/dependencies/ambiguities"
+        )
+        self.assertEqual(ambiguity_response.status_code, 200, ambiguity_response.text)
+        self.assertTrue(ambiguity_response.json()["ambiguous"])
+        modules_response = self.client.get(
+            f"/analysis-jobs/{accepted['job_id']}/dependencies/modules"
+        )
+        self.assertEqual(modules_response.status_code, 200, modules_response.text)
+        metrics_response = self.client.get(
+            f"/analysis-jobs/{accepted['job_id']}/dependencies/metrics",
+            params={"symbol_id": symbol_id},
+        )
+        self.assertEqual(metrics_response.status_code, 200, metrics_response.text)
+
+    @patch("app.services.github_analysis_worker.GitHubService")
+    def test_deleted_symbol_impact_uses_base_commit_callers(self, github_service_class):
+        repository = Repository(
+            owner="octocat",
+            name="delete-demo",
+            url="https://github.com/octocat/delete-demo",
+            default_branch="main",
+            provider="github_cloud",
+        )
+        self.db.add(repository)
+        self.db.commit()
+        self.db.refresh(repository)
+
+        service = github_service_class.return_value
+        service.fetch_pull_request.return_value = {
+            "number": 22,
+            "base": {"ref": "main", "sha": "base-sha"},
+            "head": {"ref": "feature", "sha": "head-sha"},
+            "user": {"login": "developer"},
+            "merged_at": None,
+            "state": "open",
+            "title": "Remove old API",
+            "body": "Delete obsolete function",
+            "created_at": "2026-01-01T00:00:00Z",
+        }
+        service.fetch_commits.return_value = []
+        service.fetch_changed_files.return_value = [
+            {
+                "filename": "src/service.py",
+                "status": "modified",
+                "additions": 1,
+                "deletions": 2,
+                "patch": "@@",
+            }
+        ]
+        service.fetch_diff.return_value = "PR-wide diff"
+        service.fetch_repository_tree.return_value = (
+            [
+                {"path": "src/service.py", "type": "blob", "size": 80},
+                {"path": "src/api.py", "type": "blob", "size": 80},
+            ],
+            False,
+        )
+
+        def fetch_source(_owner, _repo, file_path, sha):
+            if file_path == "src/service.py":
+                return (
+                    "def removed():\n    return True\n"
+                    if sha == "base-sha"
+                    else "def kept():\n    return True\n"
+                )
+            return (
+                "from service import removed\n"
+                "def handle():\n    return removed()\n"
+            )
+
+        service.fetch_file_content.side_effect = fetch_source
+        response = self.client.post(
+            "/analyze-pr",
+            json={"repository": "octocat/delete-demo", "pr_number": 22},
+        )
+        self.assertEqual(response.status_code, 202, response.text)
+        job_id = response.json()["job_id"]
+        worker = GitHubAnalysisWorker(session_factory=self.TestingSessionLocal)
+        self.assertEqual(worker._claim_task(), job_id)
+        worker._process_task(job_id)
+
+        results = self.client.get(f"/analysis-jobs/{job_id}/results").json()
+        dependency = results["analysis"]["dependency_analysis"]
+        deleted_impact = dependency["deleted_symbol_impacts"][0]
+        self.assertEqual(deleted_impact["symbol"]["name"], "removed")
+        self.assertEqual(deleted_impact["impact"]["impacted_symbol_count"], 1)
+        self.assertEqual(deleted_impact["caller_nodes"][0]["name"], "handle")
+        self.assertGreater(
+            self.db.query(GitHubDependencyGraphNode).filter(
+                GitHubDependencyGraphNode.task_id == job_id,
+                GitHubDependencyGraphNode.snapshot == "base",
+            ).count(),
+            0,
+        )
+        self.assertTrue(
+            self.db.query(GitHubDependencyImpactMetric).filter(
+                GitHubDependencyImpactMetric.task_id == job_id,
+                GitHubDependencyImpactMetric.snapshot == "base",
+            ).first()
+        )
+        evidence = deleted_impact["relationships"][0]
+        evidence_response = self.client.get(
+            f"/analysis-jobs/{job_id}/dependencies/evidence",
+            params={"edge_id": evidence["id"]},
+        )
+        self.assertEqual(evidence_response.status_code, 200, evidence_response.text)
+        self.assertEqual(evidence_response.json()["evidence"]["statement"], "removed()")
+        impact_response = self.client.get(
+            f"/analysis-jobs/{job_id}/dependencies/impact",
+            params={"symbol_id": deleted_impact["symbol"]["node_id"]},
+        )
+        self.assertEqual(impact_response.status_code, 200, impact_response.text)
+        traversal = self.client.get(
+            f"/analysis-jobs/{job_id}/dependencies/traverse",
+            params={
+                "symbol_id": deleted_impact["symbol"]["node_id"],
+                "direction": "callers",
+                "max_depth": 2,
+            },
+        )
+        self.assertEqual(traversal.status_code, 200, traversal.text)
+        self.assertIn(
+            "src/api.py",
+            [node["file_path"] for node in traversal.json()["nodes"]],
         )
 
     @patch("app.services.github_analysis_worker.GitHubService")
